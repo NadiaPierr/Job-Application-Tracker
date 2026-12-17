@@ -1,0 +1,35 @@
+# Java compilation and packaging output
+/bin/
+/dist/
+*.class
+*.jar
+*.jmod
+*.exe
+
+# Local application records and attachments
+/tracker-data/
+
+# Local exports and backups
+*.zip
+*.csv
+
+# JVM crash reports and logs
+hs_err_pid*.log
+replay_pid*.log
+*.log
+
+# Local IDE configuration
+/.idea/
+*.iml
+/.classpath
+/.project
+/.settings/
+/.vscode/*
+!/.vscode/settings.json
+!/.vscode/tasks.json
+!/.vscode/launch.json
+
+# Operating system files
+Thumbs.db
+Desktop.ini
+.DS_Store

@@ -1,0 +1,14 @@
+{
+    "version": "0.2.0",
+    "configurations": [
+        {
+            "type": "java",
+            "name": "Job Application Tracker (development)",
+            "request": "launch",
+            "mainClass": "App",
+            "preLaunchTask": "Build Windows executable",
+            "cwd": "${workspaceFolder}",
+            "args": ["--data-dir", "${workspaceFolder}/tracker-data"]
+        }
+    ]
+}
