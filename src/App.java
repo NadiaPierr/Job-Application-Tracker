@@ -3,13 +3,14 @@ import java.io.IOException;
 import java.net.URI;
 import java.nio.file.Path;
 import java.time.LocalDate;
+import java.time.LocalDateTime;
 import java.time.format.DateTimeParseException;
 import java.util.List;
 import java.util.Scanner;
 import javax.swing.SwingUtilities;
 
 public class App {
-    static final String VERSION = "0.15.1";
+    static final String VERSION = "0.22.0";
 
     public static void main(String[] args) {
         if (args.length == 1 && "--version".equals(args[0])) {
@@ -69,6 +70,11 @@ public class App {
 
         void run() {
             System.out.println("Job Application Tracker " + VERSION);
+            try {
+                AutomaticBackup.run(store, LocalDateTime.now());
+            } catch (IOException exception) {
+                System.out.println("The automatic backup could not be created. " + exception.getMessage());
+            }
             while (true) {
                 System.out.println("\n1. Add application\n2. View applications\n3. View by source"
                         + "\n4. View archived applications\n0. Exit");
@@ -125,13 +131,13 @@ public class App {
         }
 
         private LocalDate readPostingDate(JobApplication existing) throws EOFException {
-            String prompt = existing == null ? "Posting date (DD-MM-YYYY): "
+            String prompt = existing == null ? "Posting date (DD-MM-YYYY, optional): "
                     : "Posting date (DD-MM-YYYY) [" + existing.formattedPostingDate() + "]: ";
             while (true) {
                 try {
                     String value = read(prompt);
-                    if (value.isEmpty() && existing != null) {
-                        return existing.postedOn;
+                    if (value.isEmpty()) {
+                        return existing == null ? null : existing.postedOn;
                     }
                     LocalDate date = JobApplication.parsePostingDate(value);
                     if (!date.isAfter(LocalDate.now())) {
@@ -145,7 +151,11 @@ public class App {
         }
 
         private void viewApplications(boolean bySource, boolean archived) throws IOException {
-            List<JobApplication> applications = store.list();
+            var listing = store.scan();
+            if (!listing.damaged().isEmpty()) {
+                System.out.println("\n" + listing.warning());
+            }
+            List<JobApplication> applications = listing.applications();
             applications.removeIf(job -> job.activity.archived() != archived);
             if (applications.isEmpty()) {
                 System.out.println(archived ? "No archived applications." : "No active applications.");
@@ -163,8 +173,8 @@ public class App {
                     System.out.println("\n" + (bySource ? group : JobApplication.categoryLabel(group)));
                     previousGroup = group;
                 }
-                System.out.printf("%d. %s [%s] | %s | Posted %s (%s)%n", index + 1,
-                        job.title, job.status, job.source, job.formattedPostingDate(), job.ageOn(LocalDate.now()));
+                System.out.printf("%d. %s [%s] | %s | %s%n", index + 1,
+                        job.title, job.status, job.source, job.postingSummary(LocalDate.now()));
             }
             int choice = choose("Application number (0 to go back): ", applications.size());
             if (choice > 0) {
@@ -174,9 +184,9 @@ public class App {
 
         private void viewApplication(JobApplication job) throws IOException {
             while (true) {
-                System.out.printf("%n%s [%s]%nLink: %s%nSource: %s%nPosted: %s (%s)%nCategory: %s%n",
-                        job.title, job.status, job.link, job.source, job.formattedPostingDate(),
-                        job.ageOn(LocalDate.now()), JobApplication.categoryLabel(job.category));
+                System.out.printf("%n%s [%s]%nLink: %s%nSource: %s%n%s%nCategory: %s%n",
+                        job.title, job.status, job.link, job.source,
+                        job.postingSummary(LocalDate.now()), JobApplication.categoryLabel(job.category));
                 System.out.println("Applied on: " + (job.appliedOn == null ? "—" : job.formattedAppliedDate()));
                 System.out.println("Company: " + job.activity.company());
                 System.out.println("Recruiter / contact: " + job.activity.contact());
@@ -187,8 +197,9 @@ public class App {
                 }
                 System.out.println("1. Change status\n2. Add file\n3. Remove file\n4. Change category"
                         + "\n5. Edit application\n6. Change application date\n7. "
-                        + (job.activity.archived() ? "Unarchive application" : "Archive application") + "\n0. Back");
-                switch (choose("Choose an option: ", 7)) {
+                        + (job.activity.archived() ? "Unarchive application" : "Archive application")
+                        + "\n8. Delete application\n0. Back");
+                switch (choose("Choose an option: ", 8)) {
                     case 1:
                         job = changeStatus(job);
                         break;
@@ -227,6 +238,14 @@ public class App {
                     case 7:
                         store.save(job.withActivity(job.activity.withArchived(!job.activity.archived())));
                         return;
+                    case 8:
+                        if ("y".equalsIgnoreCase(read("Move this application and its attachments"
+                                + " to the Recycle Bin? [y/N]: "))) {
+                            store.delete(job);
+                            System.out.println("Application deleted.");
+                            return;
+                        }
+                        break;
                     default:
                         return;
                 }

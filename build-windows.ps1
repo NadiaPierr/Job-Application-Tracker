@@ -13,6 +13,8 @@ if (!$JdkHome -or !(Test-Path -LiteralPath (Join-Path $JdkHome 'bin/jpackage.exe
 $jdkBin = (Resolve-Path -LiteralPath (Join-Path $JdkHome 'bin')).Path
 $sources = @(Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'src') -Filter '*.java' -File -Recurse |
     Sort-Object FullName)
+$tests = @(Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'test') -Filter '*.java' -File -Recurse |
+    Sort-Object FullName)
 $appName = 'JobApplicationTracker'
 $dist = (New-Item -ItemType Directory -Force -Path (Join-Path $PSScriptRoot 'dist')).FullName
 $destination = Join-Path $dist $appName
@@ -21,7 +23,7 @@ $stamp = Join-Path $destination 'app/build.sha256'
 $fingerprint = (@(
     (Get-FileHash -LiteralPath $PSCommandPath).Hash
     (Get-FileHash -LiteralPath (Join-Path $jdkBin '../release')).Hash
-    $sources | ForEach-Object { "$($_.Name):$((Get-FileHash -LiteralPath $_.FullName).Hash)" }
+    $sources + $tests | ForEach-Object { "$($_.Name):$((Get-FileHash -LiteralPath $_.FullName).Hash)" }
 )) -join '|'
 if ((Test-Path -LiteralPath $executable) -and (Test-Path -LiteralPath $stamp) -and
     (Get-Content -LiteralPath $stamp -Raw).Trim() -eq $fingerprint) {
@@ -31,27 +33,37 @@ if ((Test-Path -LiteralPath $executable) -and (Test-Path -LiteralPath $stamp) -a
 
 $stage = Join-Path $dist ('.build-' + [guid]::NewGuid().ToString('N'))
 $classes = Join-Path $stage 'classes'
+$testClasses = Join-Path $stage 'test-classes'
 $inputDir = Join-Path $stage 'input'
 $imageDir = Join-Path $stage 'image'
 $previous = Join-Path $stage 'previous'
-New-Item -ItemType Directory -Path $classes, $inputDir, $imageDir | Out-Null
+New-Item -ItemType Directory -Path $classes, $testClasses, $inputDir, $imageDir | Out-Null
 try {
     $sourcePaths = @($sources.FullName)
     & (Join-Path $jdkBin 'javac.exe') --release 25 -encoding UTF-8 -d $classes @sourcePaths
     if ($LASTEXITCODE -ne 0) { throw 'Java compilation failed.' }
+
+    & (Join-Path $jdkBin 'javac.exe') --release 25 -encoding UTF-8 -cp $classes -d $testClasses @($tests.FullName)
+    if ($LASTEXITCODE -ne 0) { throw 'Test compilation failed.' }
+    & (Join-Path $jdkBin 'java.exe') -cp "$classes;$testClasses" TrackerTests
+    if ($LASTEXITCODE -ne 0) { throw 'Tests failed.' }
 
     $version = & (Join-Path $jdkBin 'java.exe') -cp $classes App --version
     if ($LASTEXITCODE -ne 0 -or $version -notmatch '^\d+\.\d+\.\d+$') {
         throw 'Could not determine the application version.'
     }
 
+    $icon = Join-Path $stage "$appName.ico"
+    & (Join-Path $jdkBin 'java.exe') -cp $classes AppIcon $icon
+    if ($LASTEXITCODE -ne 0) { throw 'Icon creation failed.' }
+
     $jar = Join-Path $inputDir 'tracker.jar'
     & (Join-Path $jdkBin 'jar.exe') --create --file $jar --main-class App -C $classes .
     if ($LASTEXITCODE -ne 0) { throw 'JAR packaging failed.' }
 
     & (Join-Path $jdkBin 'jpackage.exe') --type app-image --name $appName --app-version $version `
-        --description 'Job Application Tracker' --dest $imageDir --input $inputDir `
-        --main-jar 'tracker.jar' --main-class App --add-modules 'java.desktop,java.prefs,jdk.crypto.ec'
+        --description 'Job Application Tracker' --icon $icon --dest $imageDir --input $inputDir `
+        --main-jar 'tracker.jar' --main-class App --add-modules 'java.desktop,java.net.http,java.prefs,jdk.crypto.ec'
     if ($LASTEXITCODE -ne 0) { throw 'Windows executable packaging failed.' }
 
     $newImage = Join-Path $imageDir $appName

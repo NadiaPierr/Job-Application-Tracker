@@ -3,8 +3,11 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
 import java.util.stream.Collectors;
 import java.util.zip.ZipEntry;
@@ -19,17 +22,31 @@ final class TrackerTransfer {
         this.store = store;
     }
 
-    void backup(Path destination) throws IOException {
+    /** Counts damaged data left out of an exported file. */
+    record Omitted(int records, int histories) {
+        String message() {
+            return (records == 0 ? "" : "\nDamaged records left out: " + records + ".")
+                    + (histories == 0 ? "" : "\nDamaged posting check histories left out: " + histories + ".");
+        }
+    }
+
+    Omitted backup(Path destination) throws IOException {
+        List<Path> damaged = new ArrayList<>();
+        List<JobApplication> damagedHistories = new ArrayList<>();
         writeExport(destination, temporary -> {
             synchronized (store) {
+                var listing = store.scan();
+                damaged.addAll(listing.damaged());
                 try (var zip = new ZipOutputStream(Files.newOutputStream(temporary))) {
                     zip.putNextEntry(new ZipEntry(MANIFEST));
                     zip.closeEntry();
-                    for (JobApplication job : store.list()) {
+                    for (JobApplication job : listing.applications()) {
                         Path directory = store.root().resolve(job.id.toString());
                         zipFile(zip, directory.resolve(ApplicationStore.METADATA), job.id + "/" + ApplicationStore.METADATA);
                         Path history = directory.resolve(ApplicationStore.CHECK_HISTORY);
-                        if (Files.isRegularFile(history)) {
+                        if (!historyReadable(store, job)) {
+                            damagedHistories.add(job);
+                        } else if (Files.isRegularFile(history)) {
                             zipFile(zip, history, job.id + "/" + ApplicationStore.CHECK_HISTORY);
                         }
                         for (Path attachment : store.attachments(job)) {
@@ -39,6 +56,16 @@ final class TrackerTransfer {
                 }
             }
         });
+        return new Omitted(damaged.size(), damagedHistories.size());
+    }
+
+    private static boolean historyReadable(ApplicationStore store, JobApplication job) throws IOException {
+        try {
+            store.checkHistory(job);
+            return true;
+        } catch (ApplicationStore.DamagedHistory exception) {
+            return false;
+        }
     }
 
     private static void zipFile(ZipOutputStream zip, Path file, String name) throws IOException {
@@ -47,7 +74,7 @@ final class TrackerTransfer {
         zip.closeEntry();
     }
 
-    record RestoreResult(int imported, int skipped) {}
+    record RestoreResult(int imported, int skipped, int damagedHistories) {}
 
     RestoreResult restore(Path archive) throws IOException {
         Files.createDirectories(store.root());
@@ -61,10 +88,16 @@ final class TrackerTransfer {
                     throw new IOException("The backup contains an incomplete application.");
                 }
             }
+            // Older backups can contain a damaged history, which should not block the applications.
+            Set<UUID> damagedHistories = new HashSet<>();
             for (JobApplication job : records) {
-                stagedStore.checkHistory(job);
+                if (!historyReadable(stagedStore, job)) {
+                    Files.delete(staging.resolve(job.id.toString()).resolve(ApplicationStore.CHECK_HISTORY));
+                    damagedHistories.add(job.id);
+                }
             }
             int imported = 0;
+            int importedWithoutHistory = 0;
             synchronized (store) {
                 for (JobApplication job : records) {
                     String id = job.id.toString();
@@ -72,10 +105,13 @@ final class TrackerTransfer {
                     if (Files.notExists(destination)) {
                         Files.move(staging.resolve(id), destination);
                         imported++;
+                        if (damagedHistories.contains(job.id)) {
+                            importedWithoutHistory++;
+                        }
                     }
                 }
             }
-            return new RestoreResult(imported, records.size() - imported);
+            return new RestoreResult(imported, records.size() - imported, importedWithoutHistory);
         } finally {
             List<Path> paths;
             try (var remaining = Files.walk(staging)) {
@@ -127,21 +163,29 @@ final class TrackerTransfer {
                 && name.chars().noneMatch(character -> character < 32 || "\\:\"<>|?*".indexOf(character) >= 0);
     }
 
-    void exportCsv(Path destination) throws IOException {
+    Omitted exportCsv(Path destination) throws IOException {
+        List<Path> damaged = new ArrayList<>();
+        List<JobApplication> damagedHistories = new ArrayList<>();
         writeExport(destination, temporary -> {
             try (var output = Files.newBufferedWriter(temporary, StandardCharsets.UTF_8)) {
                 output.write("\uFEFF");
                 output.write("Title,Link,Source,Posted on,Status,Category,Follow-up date,Notes,Last checked,"
                         + "Last check result,Applied on,Company,Recruiter or contact,Archived\r\n");
                 synchronized (store) {
-                    for (JobApplication job : store.list()) {
-                        var checks = store.checkHistory(job);
+                    var listing = store.scan();
+                    damaged.addAll(listing.damaged());
+                    for (JobApplication job : listing.applications()) {
+                        boolean readable = historyReadable(store, job);
+                        if (!readable) {
+                            damagedHistories.add(job);
+                        }
+                        var checks = readable ? store.checkHistory(job) : List.<ApplicationStore.RecordedCheck>of();
                         var last = checks.isEmpty() ? null : checks.getLast();
                         output.write(List.of(job.title, job.link.toString(), job.source, job.formattedPostingDate(),
                                         job.status.toString(), job.category,
                                         job.followUpOn == null ? "" : JobApplication.formatPostingDate(job.followUpOn),
                                         job.notes, last == null ? "" : last.checkedAt().toString(),
-                                        last == null ? "" : last.result().summary(), job.formattedAppliedDate(),
+                                        !readable ? "History unavailable" : last == null ? "" : last.result().summary(), job.formattedAppliedDate(),
                                         job.activity.company(), job.activity.contact(),
                                         job.activity.archived() ? "Yes" : "No").stream()
                                 .map(TrackerTransfer::csvField).collect(Collectors.joining(",")));
@@ -150,6 +194,7 @@ final class TrackerTransfer {
                 }
             }
         });
+        return new Omitted(damaged.size(), damagedHistories.size());
     }
 
     private static String csvField(String value) {

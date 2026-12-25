@@ -8,6 +8,7 @@
 
 # Local application records and attachments
 /tracker-data/
+/tracker-data-backups/
 
 # Local exports and backups
 *.zip

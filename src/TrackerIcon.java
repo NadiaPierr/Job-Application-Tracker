@@ -11,7 +11,7 @@ import javax.swing.JMenuItem;
 import javax.swing.UIManager;
 
 enum TrackerIcon implements Icon {
-    DATA, BACKUP, RESTORE, CSV, CHART, CALENDAR, ADD, SUN, MOON, FILTER, DOCUMENT, ACTIVITY, ATTACHMENT;
+    DATA, BACKUP, RESTORE, CSV, CHART, CALENDAR, ADD, SUN, MOON, FILTER, DOCUMENT, ATTACHMENT, NOTE, BRIEFCASE, ARCHIVE, MORE, CHECK, ALERT, CHEVRON;
 
     @Override public int getIconWidth() { return 16; }
     @Override public int getIconHeight() { return 16; }
@@ -114,7 +114,33 @@ enum TrackerIcon implements Icon {
                 line(icon, 8, 12, 16, 12);
                 line(icon, 8, 16, 16, 16);
             }
-            case ACTIVITY -> line(icon, 2, 12, 6, 12, 9, 6, 13, 18, 16, 12, 22, 12);
+            case BRIEFCASE -> {
+                icon.drawRoundRect(3, 8, 18, 12, 3, 3);
+                line(icon, 9, 8, 9, 4, 15, 4, 15, 8);
+                line(icon, 3, 13, 21, 13);
+            }
+            case ARCHIVE -> {
+                icon.drawRect(3, 4, 18, 5);
+                line(icon, 5, 9, 5, 20, 19, 20, 19, 9);
+                line(icon, 10, 13, 14, 13);
+            }
+            case MORE -> {
+                icon.fillOval(3, 10, 4, 4);
+                icon.fillOval(10, 10, 4, 4);
+                icon.fillOval(17, 10, 4, 4);
+            }
+            case CHEVRON -> line(icon, 6, 10, 12, 16, 18, 10);
+            case CHECK -> line(icon, 5, 12, 10, 17, 19, 7);
+            case ALERT -> {
+                icon.drawOval(3, 3, 18, 18);
+                line(icon, 12, 7, 12, 13);
+                line(icon, 12, 17, 12, 17);
+            }
+            case NOTE -> {
+                line(icon, 4, 6, 20, 6);
+                line(icon, 4, 12, 20, 12);
+                line(icon, 4, 18, 13, 18);
+            }
             case ATTACHMENT -> {
                 Path2D clip = new Path2D.Double();
                 clip.moveTo(9, 12);

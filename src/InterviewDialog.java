@@ -2,14 +2,18 @@ import java.awt.BorderLayout;
 import java.awt.Component;
 import java.awt.Desktop;
 import java.awt.Dimension;
-import java.awt.GridLayout;
+import java.awt.event.KeyEvent;
+import java.awt.event.MouseAdapter;
+import java.awt.event.MouseEvent;
 import java.io.IOException;
+import java.net.URI;
+import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
 import java.time.format.ResolverStyle;
-import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
 import javax.swing.*;
@@ -21,125 +25,186 @@ final class InterviewDialog {
 
     private InterviewDialog() {}
 
-    static String label(ApplicationActivity.Interview interview) {
-        return DATE_TIME.format(interview.scheduledAt()) + "  |  " + interview.round();
+    static String formatTime(LocalDateTime time) {
+        return DATE_TIME.format(time);
     }
 
-    static List<ApplicationActivity.Interview> show(Component owner,
+    private static String label(ApplicationActivity.Interview interview) {
+        return formatTime(interview.scheduledAt()) + "  |  " + interview.round();
+    }
+
+    /** Returns the updated interviews, or null when the dialog is cancelled. */
+    static List<ApplicationActivity.Interview> show(Component owner, TrackerUi ui,
             List<ApplicationActivity.Interview> interviews) {
-        var draft = new ArrayList<>(interviews);
-        var selection = new JList<String>();
+        var draft = new DefaultListModel<ApplicationActivity.Interview>();
+        draft.addAll(interviews);
+        sort(draft);
+        var selection = new JList<>(draft);
         selection.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
-        var listPane = new JScrollPane(selection);
-        listPane.setPreferredSize(new Dimension(485, 210));
-        Object[] actions = {"Add", "Edit", "Remove", "Open meeting link", "Save changes", "Cancel"};
-        int selected = 0;
-        while (true) {
-            draft.sort(Comparator.comparing(ApplicationActivity.Interview::scheduledAt));
-            selection.setListData(draft.stream().map(InterviewDialog::label).toArray(String[]::new));
-            if (!draft.isEmpty()) {
-                selection.setSelectedIndex(Math.min(selected, draft.size() - 1));
+        selection.getAccessibleContext().setAccessibleName("Interviews");
+        TrackerUi.style(selection, () -> selection.setBackground(ui.theme().surface));
+        var renderer = new DefaultListCellRenderer();
+        selection.setCellRenderer((list, interview, index, selected, focused) -> {
+            JLabel cell = (JLabel) renderer.getListCellRendererComponent(list, label(interview), index,
+                    selected, focused);
+            cell.setBorder(BorderFactory.createEmptyBorder(9, 10, 9, 10));
+            return cell;
+        });
+        JScrollPane listPane = ui.outlined(new JScrollPane(selection), selection);
+        listPane.setPreferredSize(new Dimension(500, 190));
+
+        JLabel empty = new JLabel("No interviews yet.");
+        empty.setFont(TrackerUi.BODY);
+        TrackerUi.style(empty, () -> empty.setForeground(ui.theme().muted));
+        JButton add = ui.button("Add interview", false);
+        JButton edit = ui.button("Edit", false);
+        JButton remove = ui.button("Remove", false);
+        JButton open = ui.button("Open meeting link", false);
+        JPanel content = new JPanel(new BorderLayout(0, 10));
+        content.setOpaque(false);
+        content.add(empty, BorderLayout.NORTH);
+        content.add(listPane, BorderLayout.CENTER);
+        content.add(TrackerUi.actionRow(add, edit, remove, open), BorderLayout.SOUTH);
+        TrackerDialog dialog = new TrackerDialog(owner, ui, "Interviews", content, 0);
+
+        Runnable refresh = () -> {
+            var chosen = selection.getSelectedValue();
+            empty.setVisible(draft.isEmpty());
+            edit.setEnabled(chosen != null);
+            remove.setEnabled(chosen != null);
+            open.setEnabled(chosen != null && chosen.meetingLink() != null);
+        };
+        selection.addListSelectionListener(event -> refresh.run());
+        add.addActionListener(event -> {
+            var added = edit(dialog.window(), ui, null);
+            if (added != null) {
+                draft.addElement(added);
+                sort(draft);
+                selection.setSelectedValue(added, true);
             }
-            int choice = JOptionPane.showOptionDialog(owner, listPane, "Interviews",
-                    JOptionPane.DEFAULT_OPTION, JOptionPane.PLAIN_MESSAGE, null, actions, actions[0]);
-            selected = Math.max(0, selection.getSelectedIndex());
-            if (choice == 4) {
-                return draft;
+        });
+        edit.addActionListener(event -> {
+            var edited = edit(dialog.window(), ui, selection.getSelectedValue());
+            if (edited != null) {
+                draft.set(selection.getSelectedIndex(), edited);
+                sort(draft);
+                selection.setSelectedValue(edited, true);
             }
-            if (choice == 5 || choice == JOptionPane.CLOSED_OPTION) {
-                return null;
-            }
-            if (choice == 0) {
-                var interview = edit(owner, null);
-                if (interview != null) {
-                    draft.add(interview);
-                    draft.sort(Comparator.comparing(ApplicationActivity.Interview::scheduledAt));
-                    selected = draft.indexOf(interview);
+        });
+        remove.addActionListener(event -> {
+            int index = selection.getSelectedIndex();
+            draft.remove(index);
+            selection.setSelectedIndex(Math.min(index, draft.size() - 1));
+            refresh.run();
+        });
+        open.addActionListener(event -> openLink(dialog.window(), ui, selection.getSelectedValue()));
+        TrackerUi.onKey(selection, JComponent.WHEN_FOCUSED, KeyStroke.getKeyStroke(KeyEvent.VK_DELETE, 0),
+                remove::doClick);
+        selection.addMouseListener(new MouseAdapter() {
+            @Override
+            public void mouseClicked(MouseEvent event) {
+                int index = selection.locationToIndex(event.getPoint());
+                if (event.getClickCount() == 2 && SwingUtilities.isLeftMouseButton(event) && index >= 0
+                        && selection.getCellBounds(index, index).contains(event.getPoint())) {
+                    edit.doClick();
                 }
-                continue;
             }
-            if (draft.isEmpty()) {
-                JOptionPane.showMessageDialog(owner, "Add an interview first.");
-                continue;
-            }
-            var interview = draft.get(selected);
-            switch (choice) {
-                case 1 -> {
-                    var edited = edit(owner, interview);
-                    if (edited != null) {
-                        draft.set(selected, edited);
-                        draft.sort(Comparator.comparing(ApplicationActivity.Interview::scheduledAt));
-                        selected = draft.indexOf(edited);
-                    }
-                }
-                case 2 -> draft.remove(selected);
-                case 3 -> openLink(owner, interview);
-                default -> throw new IllegalStateException("Unexpected interview action");
-            }
+        });
+        if (!draft.isEmpty()) {
+            selection.setSelectedIndex(0);
         }
+        refresh.run();
+
+        boolean[] saved = {false};
+        dialog.addActions("Save changes", () -> {
+            saved[0] = true;
+            dialog.close();
+        });
+        dialog.show();
+        return saved[0] ? Collections.list(draft.elements()) : null;
     }
 
-    private static ApplicationActivity.Interview edit(Component owner, ApplicationActivity.Interview existing) {
-        var date = new JTextField(existing == null ? "" : JobApplication.formatPostingDate(existing.scheduledAt().toLocalDate()), 24);
-        var time = new JTextField(existing == null ? "" : TIME.format(existing.scheduledAt()));
-        var round = new JTextField(existing == null ? "" : existing.round());
-        var link = new JTextField(existing == null || existing.meetingLink() == null ? "" : existing.meetingLink().toString());
-        var notes = new JTextArea(existing == null ? "" : existing.notes(), 5, 28);
-        notes.setLineWrap(true);
-        notes.setWrapStyleWord(true);
-        var fields = new JPanel(new GridLayout(0, 2, 8, 8));
-        addField(fields, "Date (DD-MM-YYYY)", date);
-        addField(fields, "Time (HH:mm, local time)", time);
-        addField(fields, "Round", round);
-        addField(fields, "Meeting link (optional)", link);
-        var notesPanel = new JPanel(new BorderLayout(0, 4));
-        var notesLabel = new JLabel("Preparation notes");
-        notesLabel.setLabelFor(notes);
-        notesPanel.add(notesLabel, BorderLayout.NORTH);
-        notesPanel.add(new JScrollPane(notes), BorderLayout.CENTER);
-        var form = new JPanel(new BorderLayout(0, 12));
+    private static void sort(DefaultListModel<ApplicationActivity.Interview> draft) {
+        var sorted = Collections.list(draft.elements());
+        sorted.sort(Comparator.comparing(ApplicationActivity.Interview::scheduledAt));
+        draft.clear();
+        draft.addAll(sorted);
+    }
+
+    private static ApplicationActivity.Interview edit(Component owner, TrackerUi ui,
+            ApplicationActivity.Interview existing) {
+        JTextField date = ui.input();
+        JTextField time = ui.input();
+        JTextField round = ui.input();
+        JTextField link = ui.input();
+        if (existing != null) {
+            date.setText(JobApplication.formatPostingDate(existing.scheduledAt().toLocalDate()));
+            time.setText(TIME.format(existing.scheduledAt()));
+            round.setText(existing.round());
+            link.setText(existing.meetingLink() == null ? "" : existing.meetingLink().toString());
+            link.setCaretPosition(0);
+        }
+        JTextArea notes = ui.textArea(existing == null ? "" : existing.notes(), 5);
+        var dateField = ui.formField("Date", "DD-MM-YYYY", date, null);
+        var timeField = ui.formField("Time", "24-hour, your local time", time, null);
+        var roundField = ui.formField("Round", "such as Phone screen", round, null);
+        var linkField = ui.formField("Meeting link", "optional", link, null);
+        JPanel fields = new TrackerUi.Columns(220, 16, 12, 2);
+        fields.setOpaque(false);
+        fields.add(dateField);
+        fields.add(timeField);
+        fields.add(roundField);
+        fields.add(linkField);
+        JPanel form = new JPanel(new BorderLayout(0, 14));
+        form.setOpaque(false);
         form.add(fields, BorderLayout.NORTH);
-        form.add(notesPanel, BorderLayout.CENTER);
-        while (JOptionPane.showConfirmDialog(owner, form, existing == null ? "Add interview" : "Edit interview",
-                JOptionPane.OK_CANCEL_OPTION, JOptionPane.PLAIN_MESSAGE) == JOptionPane.OK_OPTION) {
+        form.add(ui.formField("Preparation notes", "", ui.textAreaPane(notes), null), BorderLayout.CENTER);
+
+        ApplicationActivity.Interview[] result = {null};
+        TrackerDialog dialog = new TrackerDialog(owner, ui, existing == null ? "Add interview" : "Edit interview",
+                form, 560);
+        dialog.addActions(existing == null ? "Add interview" : "Update interview", () -> {
+            LocalDate day = null;
+            LocalTime clock = null;
+            URI meetingLink = null;
             try {
-                var dateTime = LocalDateTime.of(JobApplication.parsePostingDate(date.getText().strip()),
-                        LocalTime.parse(time.getText().strip(), TIME));
-                String name = round.getText().strip();
-                if (name.isEmpty()) {
-                    throw new IllegalArgumentException("Enter the interview round.");
-                }
-                var meetingLink = link.getText().isBlank() ? null : JobApplication.postingLink(link.getText().strip());
-                return new ApplicationActivity.Interview(dateTime, name, meetingLink, notes.getText());
+                day = JobApplication.parsePostingDate(date.getText().strip());
+                dateField.setError(null);
             } catch (DateTimeParseException exception) {
-                error(owner, "Enter a valid date and a 24-hour time such as 14:30.");
-            } catch (IllegalArgumentException exception) {
-                error(owner, exception.getMessage());
+                dateField.setError("Enter a date as DD-MM-YYYY.");
             }
-        }
-        return null;
+            try {
+                clock = LocalTime.parse(time.getText().strip(), TIME);
+                timeField.setError(null);
+            } catch (DateTimeParseException exception) {
+                timeField.setError("Enter a time such as 14:30.");
+            }
+            roundField.setError(round.getText().isBlank() ? "Enter the interview round." : null);
+            try {
+                meetingLink = link.getText().isBlank() ? null : JobApplication.postingLink(link.getText().strip());
+                linkField.setError(null);
+            } catch (IllegalArgumentException exception) {
+                linkField.setError(exception.getMessage());
+            }
+            if (dateField.hasError() || timeField.hasError() || roundField.hasError() || linkField.hasError()) {
+                dialog.fit();
+                (dateField.hasError() ? date : timeField.hasError() ? time
+                        : roundField.hasError() ? round : link).requestFocusInWindow();
+                return;
+            }
+            result[0] = new ApplicationActivity.Interview(LocalDateTime.of(day, clock), round.getText().strip(),
+                    meetingLink, notes.getText());
+            dialog.close();
+        });
+        dialog.show();
+        return result[0];
     }
 
-    private static void addField(JPanel fields, String caption, JTextField input) {
-        JLabel label = new JLabel(caption);
-        label.setLabelFor(input);
-        fields.add(label);
-        fields.add(input);
-    }
-
-    private static void openLink(Component owner, ApplicationActivity.Interview interview) {
-        if (interview.meetingLink() == null) {
-            error(owner, "This interview has no meeting link.");
-            return;
-        }
+    static void openLink(Component owner, TrackerUi ui, ApplicationActivity.Interview interview) {
         try {
             Desktop.getDesktop().browse(interview.meetingLink());
         } catch (IOException | UnsupportedOperationException | SecurityException exception) {
-            error(owner, "The meeting link could not be opened.");
+            TrackerDialog.error(owner, ui, "Interviews", "The meeting link could not be opened.");
         }
-    }
-
-    private static void error(Component owner, String message) {
-        JOptionPane.showMessageDialog(owner, message, "Interviews", JOptionPane.ERROR_MESSAGE);
     }
 }

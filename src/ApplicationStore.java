@@ -1,3 +1,5 @@
+import java.awt.Desktop;
+import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -13,6 +15,8 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.Properties;
 import java.util.UUID;
+import java.util.function.Predicate;
+import java.util.stream.Collectors;
 
 final class ApplicationStore {
     static final String METADATA = "application.properties";
@@ -24,21 +28,44 @@ final class ApplicationStore {
         this.root = root;
     }
 
+    record Listing(List<JobApplication> applications, List<Path> damaged) {
+        String warning() {
+            String files = damaged.stream().limit(5).map(Path::toString).collect(Collectors.joining("\n"));
+            if (damaged.size() > 5) {
+                files += "\nand " + (damaged.size() - 5) + " more";
+            }
+            return "These application records could not be read and are not shown:\n" + files
+                    + "\n\nThe files have not been changed. To recover a record from a backup, move its folder"
+                    + "\nout of the tracker data directory, then restore the backup.";
+        }
+    }
+
     List<JobApplication> list() throws IOException {
+        return scan().applications();
+    }
+
+    // Keep readable records available when others are damaged.
+    Listing scan() throws IOException {
         Files.createDirectories(root);
         List<JobApplication> applications = new ArrayList<>();
+        List<Path> damaged = new ArrayList<>();
         try (DirectoryStream<Path> directories = Files.newDirectoryStream(root)) {
             for (Path directory : directories) {
                 Path metadata = directory.resolve(METADATA);
                 if (Files.isRegularFile(metadata)) {
-                    applications.add(load(metadata));
+                    try {
+                        applications.add(load(metadata));
+                    } catch (IOException exception) {
+                        damaged.add(metadata);
+                    }
                 }
             }
         }
         applications.sort(Comparator.comparing((JobApplication job) -> job.category)
-                .thenComparing(job -> job.postedOn, Comparator.reverseOrder())
+                .thenComparing(job -> job.postedOn, Comparator.nullsLast(Comparator.reverseOrder()))
                 .thenComparing(job -> job.title).thenComparing(job -> job.id));
-        return applications;
+        damaged.sort(Comparator.naturalOrder());
+        return new Listing(applications, damaged);
     }
 
     private JobApplication load(Path metadata) throws IOException {
@@ -53,7 +80,8 @@ final class ApplicationStore {
                     JobApplication.postingLink(required(properties, "link")),
                     required(properties, "title"),
                     required(properties, "source"),
-                    LocalDate.parse(properties.getProperty("postedOn")),
+                    properties.getProperty("postedOn") == null ? null
+                            : LocalDate.parse(properties.getProperty("postedOn")),
                     ApplicationStatus.valueOf(properties.getProperty("status")),
                     properties.getProperty("category", ""),
                     properties.getProperty("followUpOn") == null ? null
@@ -75,7 +103,9 @@ final class ApplicationStore {
         properties.setProperty("link", job.link.toString());
         properties.setProperty("title", job.title);
         properties.setProperty("source", job.source);
-        properties.setProperty("postedOn", job.postedOn.toString());
+        if (job.postedOn != null) {
+            properties.setProperty("postedOn", job.postedOn.toString());
+        }
         properties.setProperty("status", job.status.name());
         properties.setProperty("category", job.category);
         if (job.followUpOn != null) {
@@ -87,6 +117,19 @@ final class ApplicationStore {
         }
         writeActivity(properties, job.activity);
         writeProperties(directory.resolve(METADATA), properties);
+    }
+
+    void delete(JobApplication job) throws IOException {
+        delete(job, folder -> Desktop.isDesktopSupported()
+                && Desktop.getDesktop().isSupported(Desktop.Action.MOVE_TO_TRASH)
+                && Desktop.getDesktop().moveToTrash(folder));
+    }
+
+    synchronized void delete(JobApplication job, Predicate<File> recycle) throws IOException {
+        if (!recycle.test(root.resolve(job.id.toString()).toFile())) {
+            throw new IOException("The application could not be moved to the Recycle Bin."
+                    + " Close any of its attachments that are open and try again.");
+        }
     }
 
     private static ApplicationActivity readActivity(Properties properties) {
@@ -146,6 +189,14 @@ final class ApplicationStore {
 
     record RecordedCheck(Instant checkedAt, PostingCheck result) {}
 
+    /** The history file was read but its contents are invalid. */
+    @SuppressWarnings("serial")
+    static final class DamagedHistory extends IOException {
+        DamagedHistory(Throwable cause) {
+            super("Invalid posting check history.", cause);
+        }
+    }
+
     List<RecordedCheck> checkHistory(JobApplication job) throws IOException {
         Path file = root.resolve(job.id.toString()).resolve(CHECK_HISTORY);
         if (!Files.exists(file)) {
@@ -166,7 +217,7 @@ final class ApplicationStore {
             }
             return checks;
         } catch (RuntimeException exception) {
-            throw new IOException("Invalid posting check history.", exception);
+            throw new DamagedHistory(exception);
         }
     }
 
@@ -175,7 +226,15 @@ final class ApplicationStore {
     }
 
     synchronized void recordCheck(JobApplication job, PostingCheck result) throws IOException {
-        List<RecordedCheck> checks = new ArrayList<>(checkHistory(job));
+        Path file = root.resolve(job.id.toString()).resolve(CHECK_HISTORY);
+        List<RecordedCheck> checks = new ArrayList<>();
+        try {
+            checks.addAll(checkHistory(job));
+        } catch (DamagedHistory exception) {
+            // Keep the unreadable file, but let new checks start a fresh history.
+            Files.move(file, Files.createTempFile(file.getParent(), "posting-checks-damaged-", ".properties"),
+                    StandardCopyOption.REPLACE_EXISTING);
+        }
         checks.add(new RecordedCheck(Instant.now(), result));
         Properties properties = new Properties();
         properties.setProperty("count", Integer.toString(checks.size()));
@@ -185,7 +244,7 @@ final class ApplicationStore {
             properties.setProperty(index + ".summary", check.result().summary());
             properties.setProperty(index + ".explanation", check.result().explanation());
         }
-        writeProperties(root.resolve(job.id.toString()).resolve(CHECK_HISTORY), properties);
+        writeProperties(file, properties);
     }
 
     private static void writeProperties(Path file, Properties properties) throws IOException {
@@ -223,6 +282,10 @@ final class ApplicationStore {
             throw new IOException("Choose an existing file.");
         }
         Path directory = attachmentDirectory(job);
+        if (Files.exists(directory.resolve(source.getFileName()))) {
+            throw new IOException("A file named " + source.getFileName()
+                    + " is already attached. Rename the new file or remove the attached one first.");
+        }
         Files.createDirectories(directory);
         Path temporary = Files.createTempFile(directory.getParent(), "attachment-", ".tmp");
         try {

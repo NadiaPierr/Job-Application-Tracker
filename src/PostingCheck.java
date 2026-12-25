@@ -23,6 +23,11 @@ record PostingCheck(String summary, String explanation) {
         if (currentDate == null) {
             return new PostingCheck("Couldn’t verify", "The page did not provide a clear posting date.");
         }
+        if (job.postedOn == null) {
+            return new PostingCheck("Posting date found", "Date on site: "
+                    + JobApplication.formatPostingDate(currentDate)
+                    + "\nEdit the application to save this date and detect later changes.");
+        }
         String dates = "Saved date: " + job.formattedPostingDate()
                 + "\nDate on site: " + JobApplication.formatPostingDate(currentDate);
         if (currentDate.isAfter(job.postedOn)) {
