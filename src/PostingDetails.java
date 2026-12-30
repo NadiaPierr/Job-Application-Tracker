@@ -1,11 +1,14 @@
 import java.io.IOException;
 import java.io.StringReader;
+import java.math.BigDecimal;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
+import java.text.DecimalFormat;
+import java.text.DecimalFormatSymbols;
 import java.time.Duration;
 import java.time.LocalDate;
 import java.time.format.DateTimeFormatter;
@@ -21,12 +24,14 @@ import java.util.concurrent.TimeoutException;
 import java.util.regex.MatchResult;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import java.util.stream.Collectors;
+import java.util.stream.Stream;
 import javax.swing.text.MutableAttributeSet;
 import javax.swing.text.html.HTML;
 import javax.swing.text.html.HTMLEditorKit;
 import javax.swing.text.html.parser.ParserDelegator;
 
-record PostingDetails(String title, String company, LocalDate postedOn, boolean closed) {
+record PostingDetails(String title, String company, LocalDate postedOn, boolean closed, JobTerms terms) {
     private static final int MAX_BYTES = 2 * 1024 * 1024;
     private static final int FETCH_SECONDS = 20;
     private static final HttpClient CLIENT = HttpClient.newBuilder()
@@ -45,6 +50,22 @@ record PostingDetails(String title, String company, LocalDate postedOn, boolean 
                     + "(?:is no longer (?:available|accepting applications)|has (?:expired|been filled|been removed)|is closed)"
                     + "|we are no longer accepting applications for this (?:job|position))\\b");
 
+    private static final String LINKEDIN_CLOSED = "No longer accepting applications";
+    // Some sites wrap their JSON in a CDATA section, usually commented out.
+    private static final Pattern CDATA = Pattern.compile(
+            "\\A\\s*(?://|/\\*)?\\s*<!\\[CDATA\\[(?:\\s*\\*/)?|(?://|/\\*)?\\s*\\]\\]>(?:\\s*\\*/)?\\s*\\z");
+    private static final Pattern POSTING_ID = Pattern.compile("(?i)[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|[0-9]{6,}");
+    private static final Pattern ACCESS_PAGE = Pattern.compile(
+            "(?i)log-?in|sign-?in|auth|captcha|challenge|checkpoint|consent|verify|block");
+
+    /** The site answered a posting's link with one of its other pages, such as its job search. */
+    @SuppressWarnings("serial")
+    static final class PostingReplaced extends IOException {
+        PostingReplaced() {
+            super("The link now opens a different page on the site, so the posting has probably been removed.");
+        }
+    }
+
     @SuppressWarnings("serial")
     static final class HttpFailure extends IOException {
         final int status;
@@ -52,6 +73,11 @@ record PostingDetails(String title, String company, LocalDate postedOn, boolean 
         HttpFailure(int status) {
             super("The posting site returned HTTP " + status + ".");
             this.status = status;
+        }
+
+        /** Whether the site refused because of too many visits. LinkedIn also uses 999 for this. */
+        boolean limited() {
+            return status == 429 || status == 999;
         }
     }
 
@@ -71,7 +97,25 @@ record PostingDetails(String title, String company, LocalDate postedOn, boolean 
                 charset = Charset.forName(match.group(1));
             }
         }
-        return parse(new String(response.body(), charset));
+        PostingDetails details = parse(new String(response.body(), charset));
+        if (details.company.isEmpty() && details.postedOn == null && !details.closed
+                && replaced(link, response.uri())) {
+            throw new PostingReplaced();
+        }
+        return details;
+    }
+
+    /** Whether a redirect within a site dropped the ID that the posting's link contains. */
+    static boolean replaced(URI link, URI shown) {
+        List<String> ids = POSTING_ID.matcher(link.getPath()).results().map(MatchResult::group).toList();
+        return !ids.isEmpty() && ids.stream().noneMatch(shown.toString()::contains)
+                && site(link).equals(site(shown)) && !ACCESS_PAGE.matcher(shown.getPath()).find();
+    }
+
+    // Ignores subdomains, since a site can redirect to a regional one.
+    private static String site(URI link) {
+        String[] parts = link.getHost().toLowerCase(Locale.ROOT).split("\\.");
+        return parts.length < 2 ? parts[0] : parts[parts.length - 2] + "." + parts[parts.length - 1];
     }
 
     private static HttpResponse<byte[]> send(URI link) throws IOException {
@@ -109,25 +153,85 @@ record PostingDetails(String title, String company, LocalDate postedOn, boolean 
     static PostingDetails parse(String html) throws IOException {
         PageMetadata page = new PageMetadata();
         new ParserDelegator().parse(new StringReader(html), page, true);
-        boolean closed = CLOSED_NOTICE.matcher(page.visibleText).find()
+        boolean closed = page.closedLabel || CLOSED_NOTICE.matcher(page.visibleText).find()
                 || page.heading.toString().strip().matches("(?i)(?:job|posting|position) (?:not found|no longer available)[.!]?");
         List<Map<?, ?>> postings = new ArrayList<>();
         for (String script : page.scripts) {
             try {
-                collectPostings(new Json(script).read(), postings);
+                collectPostings(new Json(CDATA.matcher(script).replaceAll("")).read(), postings);
             } catch (IllegalArgumentException ignored) {
                 // Other metadata can still be read if a script is malformed.
             }
         }
         List<Map<?, ?>> unique = postings.stream().distinct().toList();
         if (unique.size() > 1) {
-            return new PostingDetails("", "", null, closed);
+            return new PostingDetails("", "", null, closed, JobTerms.NONE);
         }
         Map<?, ?> posting = unique.isEmpty() ? Map.of() : unique.getFirst();
-        return new PostingDetails(firstText(jsonText(posting.get("title")), page.openGraphTitle,
-                page.heading.toString(), page.pageTitle.toString()),
-                organizationName(posting.get("hiringOrganization")),
-                readDate(firstText(posting.get("datePosted"), page.postingDate)), closed);
+        return new PostingDetails(firstText(jsonText(posting.get("title")), page.title()),
+                firstText(organizationName(posting.get("hiringOrganization")), page.company.toString()),
+                readDate(firstText(posting.get("datePosted"), page.postingDate)), closed,
+                new JobTerms(firstText(locations(posting.get("jobLocation")), page.location.toString()),
+                        "TELECOMMUTE".equalsIgnoreCase(jsonText(posting.get("jobLocationType")))
+                                ? JobTerms.Workplace.REMOTE : null,
+                        salary(posting.get("baseSalary"))));
+    }
+
+    private static String locations(Object value) {
+        List<String> places = (value instanceof List<?> list ? list.stream() : Stream.ofNullable(value))
+                .map(PostingDetails::location).filter(place -> !place.isEmpty()).distinct().toList();
+        return places.stream().limit(3).collect(Collectors.joining("; "))
+                + (places.size() > 3 ? "; and " + (places.size() - 3) + " more" : "");
+    }
+
+    private static String location(Object place) {
+        Object address = place instanceof Map<?, ?> object ? object.get("address") : place;
+        if (!(address instanceof Map<?, ?> parts)) {
+            return firstText(jsonText(address), place instanceof Map<?, ?> object ? jsonText(object.get("name")) : "");
+        }
+        Object country = parts.get("addressCountry");
+        String area = Stream.of(parts.get("addressLocality"), parts.get("addressRegion")).map(PostingDetails::jsonText)
+                .filter(text -> !text.isEmpty()).distinct().collect(Collectors.joining(", "));
+        return firstText(area, jsonText(country instanceof Map<?, ?> object ? object.get("name") : country));
+    }
+
+    /** Returns text such as EUR 30,000–40,000 a year, or an empty string when no amount is given. */
+    private static String salary(Object value) {
+        if (!(value instanceof Map<?, ?> salary)) {
+            return "";
+        }
+        Map<?, ?> range = salary.get("value") instanceof Map<?, ?> object ? object : salary;
+        String low = amount(range.get("minValue"));
+        String high = amount(range.get("maxValue"));
+        String amount = low.isEmpty() || high.isEmpty() || low.equals(high)
+                ? !low.isEmpty() ? (high.isEmpty() ? "from " : "") + low
+                        : !high.isEmpty() ? "up to " + high : amount(range.get("value"))
+                : low + "–" + high;
+        if (amount.isEmpty()) {
+            return "";
+        }
+        String period = switch (firstText(jsonText(range.get("unitText")), jsonText(salary.get("unitText")))
+                .toUpperCase(Locale.ROOT)) {
+            case "HOUR" -> " an hour";
+            case "DAY" -> " a day";
+            case "WEEK" -> " a week";
+            case "MONTH" -> " a month";
+            case "YEAR" -> " a year";
+            default -> "";
+        };
+        return (firstText(jsonText(salary.get("currency")), jsonText(range.get("currency"))) + " " + amount + period).strip();
+    }
+
+    private static String amount(Object value) {
+        String text = value instanceof Json.Literal literal ? literal.value() : jsonText(value);
+        try {
+            BigDecimal number = new BigDecimal(text);
+            // Sites use zero for a missing amount. The upper limit also keeps huge exponents from being written out.
+            return number.signum() <= 0 || number.compareTo(BigDecimal.valueOf(1_000_000_000_000L)) > 0 ? ""
+                    : new DecimalFormat("#,##0.##", DecimalFormatSymbols.getInstance(Locale.ROOT)).format(number);
+        } catch (NumberFormatException exception) {
+            return "";
+        }
     }
 
     private static String organizationName(Object organization) {
@@ -197,12 +301,27 @@ record PostingDetails(String title, String company, LocalDate postedOn, boolean 
         final List<String> scripts = new ArrayList<>();
         final StringBuilder heading = new StringBuilder();
         final StringBuilder pageTitle = new StringBuilder();
+        final StringBuilder company = new StringBuilder();
+        final StringBuilder location = new StringBuilder();
         final StringBuilder visibleText = new StringBuilder();
         String openGraphTitle = "";
         String postingDate = "";
         boolean inHeading;
         boolean inTitle;
+        boolean inCompany;
+        boolean inLocation;
         boolean inJson;
+        boolean closedLabel;
+
+        /** Returns the main heading when the page title only adds to it, such as a company and place. */
+        String title() {
+            String name = heading.toString().strip();
+            String full = firstText(openGraphTitle, name, pageTitle.toString());
+            boolean extended = !name.isEmpty() && full.length() > name.length()
+                    && full.regionMatches(true, 0, name, 0, name.length())
+                    && !Character.isLetterOrDigit(full.charAt(name.length()));
+            return extended ? name : full;
+        }
 
         @Override
         public void handleStartTag(HTML.Tag tag, MutableAttributeSet attributes, int position) {
@@ -212,6 +331,11 @@ record PostingDetails(String title, String company, LocalDate postedOn, boolean 
             }
             inHeading |= tag == HTML.Tag.H1 && heading.isEmpty();
             inTitle |= tag == HTML.Tag.TITLE;
+            // LinkedIn's public pages give the company and location only in these elements.
+            inCompany |= tag == HTML.Tag.A && company.isEmpty()
+                    && attribute(attributes, HTML.Attribute.CLASS).contains("topcard__org-name-link");
+            inLocation |= tag == HTML.Tag.SPAN && location.isEmpty()
+                    && attribute(attributes, HTML.Attribute.CLASS).contains("topcard__flavor--bullet");
             readMetadata(tag, attributes);
         }
 
@@ -237,12 +361,18 @@ record PostingDetails(String title, String company, LocalDate postedOn, boolean 
             if (tag == HTML.Tag.SCRIPT) inJson = false;
             if (tag == HTML.Tag.H1) inHeading = false;
             if (tag == HTML.Tag.TITLE) inTitle = false;
+            if (tag == HTML.Tag.A) inCompany = false;
+            if (tag == HTML.Tag.SPAN) inLocation = false;
         }
 
         @Override
         public void handleText(char[] text, int position) {
             if (inHeading) heading.append(text);
             if (inTitle) pageTitle.append(text);
+            if (inCompany) company.append(text);
+            if (inLocation) location.append(text);
+            // LinkedIn shows this as a label of its own. Within a sentence it could mean anything.
+            closedLabel |= new String(text).strip().equalsIgnoreCase(LINKEDIN_CLOSED);
             visibleText.append(text).append(' ');
         }
 

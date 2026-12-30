@@ -5,6 +5,7 @@ import java.io.IOException;
 import java.net.URI;
 import java.time.LocalDate;
 import java.time.format.DateTimeParseException;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.ExecutionException;
@@ -21,6 +22,9 @@ final class ApplicationForm {
     private final JTextField urlInput;
     private final JTextField titleInput;
     private final JTextField companyInput;
+    private final JTextField locationInput;
+    private final JComboBox<Object> workplaceInput = new JComboBox<>();
+    private final JTextField salaryInput;
     private final JTextField sourceInput;
     private final JTextField dateInput;
     private final JTextField appliedInput;
@@ -33,10 +37,24 @@ final class ApplicationForm {
     private final JLabel feedback = new JLabel();
     private JobApplication result;
 
-    /** Returns the application to select, or null when the form is cancelled. */
+    /** Whether the link came from the clipboard. */
+    private boolean copied;
+
+    /**
+     * Returns the application to select, or null when the form is cancelled.
+     * A copied link is filled in and fetched. It is null when there is none.
+     */
     static JobApplication show(Frame owner, TrackerUi ui, ApplicationStore store,
-                               List<String> categories, JobApplication existing) {
+                               List<String> categories, JobApplication existing, URI copiedLink) {
         ApplicationForm form = new ApplicationForm(owner, ui, store, categories, existing);
+        if (copiedLink != null) {
+            form.copied = true;
+            form.urlInput.setText(copiedLink.toString());
+            // Pasting another link replaces this one. Selecting backwards shows the start of a long link.
+            form.urlInput.setCaretPosition(form.urlInput.getText().length());
+            form.urlInput.moveCaretPosition(0);
+            form.fetchDetails();
+        }
         form.dialog.show();
         return form.result;
     }
@@ -49,6 +67,14 @@ final class ApplicationForm {
         urlInput = ui.input();
         titleInput = ui.input();
         companyInput = ui.input();
+        locationInput = ui.input();
+        workplaceInput.setFont(TrackerUi.BODY);
+        workplaceInput.addItem("");
+        for (JobTerms.Workplace workplace : JobTerms.Workplace.values()) {
+            workplaceInput.addItem(workplace);
+        }
+        workplaceInput.setPreferredSize(new Dimension(120, 35));
+        salaryInput = ui.input();
         sourceInput = ui.input();
         dateInput = ui.input();
         appliedInput = ui.input();
@@ -70,6 +96,10 @@ final class ApplicationForm {
             urlInput.setCaretPosition(0);
             titleInput.setText(existing.title);
             companyInput.setText(existing.activity.company());
+            JobTerms terms = existing.activity.terms();
+            locationInput.setText(terms.location());
+            workplaceInput.setSelectedItem(terms.workplace() == null ? "" : terms.workplace());
+            salaryInput.setText(terms.salary());
             sourceInput.setText(existing.source);
             dateInput.setText(existing.formattedPostingDate());
             appliedInput.setText(existing.formattedAppliedDate());
@@ -79,7 +109,7 @@ final class ApplicationForm {
         feedback.setFont(TrackerUi.BODY.deriveFont(13f));
         TrackerUi.style(feedback, () -> feedback.setForeground(ui.theme().muted));
         feedback.setText(existing == null ? "Paste a link, then fetch to fill in the details below."
-                : "Fetch again to refresh the title, company, source, and posting date.");
+                : "Fetch again to compare your details with the posting.");
         JPanel posting = new JPanel(new BorderLayout(0, 4));
         posting.setOpaque(false);
         posting.add(urlField, BorderLayout.NORTH);
@@ -88,11 +118,14 @@ final class ApplicationForm {
         JPanel details = grid();
         details.add(ui.formField("Job title", "defaults to the link", titleInput, null));
         details.add(ui.formField("Company", "", companyInput, null));
-        details.add(ui.formField("Source", "defaults to the domain", sourceInput, null));
+        details.add(ui.formField("Location", "", locationInput, null));
+        details.add(ui.formField("Workplace", "", workplaceInput, null));
+        details.add(ui.formField("Salary", "such as €30,000 a year", salaryInput, null));
         details.add(dateField);
         JPanel optional = grid();
         optional.add(appliedField);
         optional.add(ui.formField("Category", "choose or type", categoryInput, null));
+        optional.add(ui.formField("Source", "defaults to the domain", sourceInput, null));
         optional.add(ui.formField("Recruiter / contact", "", contactInput, null));
 
         JPanel content = new JPanel();
@@ -148,7 +181,13 @@ final class ApplicationForm {
             JobApplication job = (existing == null ? JobApplication.create(url, title, source, date, category)
                     : existing.withPostingDetails(url, title, source, date).withCategory(category))
                     .withAppliedOn(appliedInput.getText());
-            job = job.withActivity(job.activity.withEmployer(companyInput.getText(), contactInput.getText()));
+            if (existing == null && job.appliedOn != null) {
+                job = job.withStatus(ApplicationStatus.APPLIED);
+            }
+            job = job.withActivity(job.activity.withEmployer(companyInput.getText(), contactInput.getText())
+                    .withTerms(new JobTerms(locationInput.getText(),
+                            workplaceInput.getSelectedItem() instanceof JobTerms.Workplace workplace ? workplace : null,
+                            salaryInput.getText())));
             UUID editedId = job.id;
             URI link = url;
             JobApplication duplicate = store.list().stream()
@@ -192,6 +231,20 @@ final class ApplicationForm {
         return choice[0];
     }
 
+    /** Returns the link when the text is nothing else, such as after copying it from a browser, or null. */
+    static URI copiedLink(String text) {
+        if (text == null || text.length() > 4000) {
+            return null;
+        }
+        try {
+            URI link = JobApplication.postingLink(text.strip());
+            // Never send a user name or password that is part of a link.
+            return link.getUserInfo() == null ? link : null;
+        } catch (IllegalArgumentException exception) {
+            return null;
+        }
+    }
+
     private static boolean validDate(TrackerUi.FormField field, JTextField input, String futureMessage) {
         String error = null;
         try {
@@ -209,6 +262,8 @@ final class ApplicationForm {
     static JComboBox<String> categoryInput(List<String> categories, String selected) {
         JComboBox<String> input = new JComboBox<>();
         input.setEditable(true);
+        // Keep long category names from widening the window.
+        input.setPrototypeDisplayValue("Category name");
         input.setFont(TrackerUi.BODY);
         input.addItem("");
         categories.forEach(input::addItem);
@@ -218,7 +273,6 @@ final class ApplicationForm {
     }
 
     private void fetchDetails() {
-        boolean refreshExisting = existing != null;
         URI url;
         String enteredLink = urlInput.getText().strip();
         try {
@@ -232,9 +286,14 @@ final class ApplicationForm {
         String originalTitle = titleInput.getText();
         String originalSource = sourceInput.getText();
         String originalCompany = companyInput.getText();
+        String originalLocation = locationInput.getText();
+        Object originalWorkplace = workplaceInput.getSelectedItem();
+        String originalSalary = salaryInput.getText();
         String originalDate = dateInput.getText();
         fetch.setEnabled(false);
-        feedback.setText("Fetching posting details...");
+        String origin = copied ? " from the link you copied" : "";
+        copied = false;
+        feedback.setText("Fetching posting details" + origin + "...");
         new SwingWorker<PostingDetails, Void>() {
             @Override
             protected PostingDetails doInBackground() throws IOException {
@@ -250,32 +309,84 @@ final class ApplicationForm {
                 }
                 try {
                     PostingDetails details = get();
-                    applyFetchedValue(sourceInput, originalSource, url.getHost(), refreshExisting);
-                    applyFetchedValue(titleInput, originalTitle, details.title(), refreshExisting);
-                    applyFetchedValue(companyInput, originalCompany, details.company(), refreshExisting);
                     String fetchedDate = details.postedOn() == null ? ""
                             : JobApplication.formatPostingDate(details.postedOn());
-                    applyFetchedValue(dateInput, originalDate, fetchedDate, refreshExisting);
-                    feedback.setText(details.title().isBlank() || fetchedDate.isBlank()
-                            ? "Some details were unavailable. Review the fields before saving."
-                            : "Details filled in. Review them before saving.");
+                    if (existing != null && sourceInput.getText().equals(existing.link.getHost())) {
+                        sourceInput.setText(url.getHost());
+                    } else {
+                        fillBlank(sourceInput, originalSource, url.getHost());
+                    }
+                    boolean defaultTitle = existing != null && originalTitle.equals(existing.link.toString());
+                    boolean filled = false;
+                    var changes = new ArrayList<FetchReview.Change>();
+                    filled |= useFetched("Job title", titleInput, originalTitle, details.title(), defaultTitle, changes);
+                    filled |= useFetched("Company", companyInput, originalCompany, details.company(), false, changes);
+                    filled |= useFetched("Location", locationInput, originalLocation, details.terms().location(), false, changes);
+                    filled |= useWorkplace(originalWorkplace, details.terms().workplace(), changes);
+                    filled |= useFetched("Salary", salaryInput, originalSalary, details.terms().salary(), false, changes);
+                    filled |= useFetched("Posted on", dateInput, originalDate, fetchedDate, false, changes);
+                    if (existing == null) {
+                        feedback.setText(details.title().isBlank() || fetchedDate.isBlank()
+                                ? "Some details were unavailable. Review the fields before saving."
+                                : "Details filled in" + origin + ". Review them before saving.");
+                        return;
+                    }
+                    boolean replaced = !changes.isEmpty() && FetchReview.show(dialog.window(), ui, changes) > 0;
+                    feedback.setText(filled || replaced ? "Details updated. Save to keep them."
+                            : changes.isEmpty() ? "The posting has nothing new." : "Your details were kept.");
                 } catch (InterruptedException exception) {
                     Thread.currentThread().interrupt();
                     feedback.setText("Fetch interrupted. You can enter the details manually.");
                 } catch (ExecutionException exception) {
-                    applyFetchedValue(sourceInput, originalSource, url.getHost(), false);
-                    feedback.setText("Could not read the posting. You can enter the details manually.");
+                    fillBlank(sourceInput, originalSource, url.getHost());
+                    feedback.setText(exception.getCause() instanceof PostingDetails.HttpFailure failure && failure.limited()
+                            ? "The site is limiting visits. Try again later, or enter the details manually."
+                            : "Could not read the posting. You can enter the details manually.");
                 }
             }
         }.execute();
     }
 
-    private static void applyFetchedValue(JTextField field, String original, String fetched,
-                                          boolean refreshExisting) {
-        if (!fetched.isBlank() && field.getText().equals(original)
-                && (refreshExisting || original.isBlank())) {
-            field.setText(fetched);
-            field.setCaretPosition(0);
+    /** Fills a blank field, or adds a difference to review. Returns whether the field was filled. */
+    private boolean useFetched(String label, JTextField field, String original, String fetched, boolean replaceable,
+                               List<FetchReview.Change> changes) {
+        if (replaceable && !fetched.isBlank() && field.getText().equals(original)) {
+            setFromStart(field, fetched);
+            return true;
         }
+        if (existing != null && !fetched.isBlank() && !original.isBlank() && field.getText().equals(original)
+                && !fetched.strip().equals(original.strip())) {
+            changes.add(new FetchReview.Change(label, original, fetched, () -> setFromStart(field, fetched)));
+        }
+        return fillBlank(field, original, fetched);
+    }
+
+    private boolean useWorkplace(Object original, JobTerms.Workplace fetched, List<FetchReview.Change> changes) {
+        if (fetched == null || fetched == original || !original.equals(workplaceInput.getSelectedItem())) {
+            return false;
+        }
+        if (original.equals("")) {
+            workplaceInput.setSelectedItem(fetched);
+            return true;
+        }
+        if (existing != null) {
+            changes.add(new FetchReview.Change("Workplace", original.toString(), fetched.toString(),
+                    () -> workplaceInput.setSelectedItem(fetched)));
+        }
+        return false;
+    }
+
+    // Text typed while the posting was being fetched is kept.
+    private static boolean fillBlank(JTextField field, String original, String fetched) {
+        if (fetched.isBlank() || !original.isBlank() || !field.getText().equals(original)) {
+            return false;
+        }
+        setFromStart(field, fetched);
+        return true;
+    }
+
+    private static void setFromStart(JTextField field, String text) {
+        field.setText(text);
+        field.setCaretPosition(0);
     }
 }

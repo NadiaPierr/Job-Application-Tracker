@@ -74,6 +74,11 @@ final class TrackerUi {
         return field;
     }
 
+    /** Lets the panel behind the component receive dropped files. Text fields and lists refuse them. */
+    static void passDrops(JComponent component) {
+        component.setDropTarget(null);
+    }
+
     /** A caption above its value, for showing details in columns. */
     JPanel detailField(String text, JTextField value) {
         JPanel field = new JPanel(new BorderLayout());
@@ -86,6 +91,7 @@ final class TrackerUi {
         style(value, () -> {
             value.setBackground(theme.surface);
             value.setForeground(theme.ink);
+            passDrops(value);
         });
         field.add(label, BorderLayout.NORTH);
         field.add(value, BorderLayout.CENTER);
@@ -189,7 +195,8 @@ final class TrackerUi {
 
     /** A text field with a themed border that shows focus. */
     JTextField input() {
-        JTextField field = new JTextField();
+        // A set number of columns keeps long text, such as a link, from widening the window.
+        JTextField field = new JTextField(12);
         field.setFont(BODY);
         followFocus(field, field, () -> {
             field.setBackground(theme.surface);
@@ -215,9 +222,59 @@ final class TrackerUi {
         return pane;
     }
 
-    /** A button that looks like a link. */
+    /** A button that looks like a link and is underlined while it has focus. */
+    @SuppressWarnings("serial")
+    JCheckBox checkBox(String text) {
+        JCheckBox box = new JCheckBox(text, new BoxIcon());
+        box.setFont(BODY.deriveFont(Font.BOLD));
+        box.setOpaque(false);
+        box.setBorder(BorderFactory.createEmptyBorder());
+        box.setIconTextGap(8);
+        box.setFocusPainted(false);
+        style(box, () -> box.setForeground(theme.ink));
+        return box;
+    }
+
+    private final class BoxIcon implements Icon {
+        @Override public int getIconWidth() { return 18; }
+        @Override public int getIconHeight() { return 18; }
+
+        @Override
+        public void paintIcon(Component component, Graphics graphics, int x, int y) {
+            boolean selected = ((JCheckBox) component).isSelected();
+            Graphics2D box = smooth(graphics);
+            box.translate(x, y);
+            box.setColor(selected ? theme.accent : theme.surface);
+            box.fillRoundRect(2, 2, 13, 13, 4, 4);
+            box.setColor(selected || component.isFocusOwner() ? theme.accent : theme.muted);
+            box.drawRoundRect(2, 2, 13, 13, 4, 4);
+            if (component.isFocusOwner()) {
+                box.drawRoundRect(0, 0, 17, 17, 6, 6);
+            }
+            if (selected) {
+                box.setColor(theme.surface);
+                box.setStroke(new java.awt.BasicStroke(1.8f, java.awt.BasicStroke.CAP_ROUND, java.awt.BasicStroke.JOIN_ROUND));
+                box.drawPolyline(new int[] {5, 8, 12}, new int[] {9, 12, 6}, 3);
+            }
+            box.dispose();
+        }
+    }
+
     JButton linkButton(String text) {
-        JButton button = new JButton(text);
+        JButton button = new JButton(text) {
+            @Override
+            protected void paintComponent(Graphics graphics) {
+                super.paintComponent(graphics);
+                if (hasFocus()) {
+                    var metrics = graphics.getFontMetrics(getFont());
+                    int start = getIcon() == null ? 0 : getIcon().getIconWidth() + getIconTextGap();
+                    int width = Math.min(metrics.stringWidth(getText()), getWidth() - start);
+                    graphics.setColor(getForeground());
+                    graphics.fillRect(start, getHeight() - 2, width, 2);
+                }
+            }
+        };
+        button.setFocusPainted(false);
         button.setFont(BODY.deriveFont(Font.BOLD));
         button.setHorizontalAlignment(SwingConstants.LEADING);
         button.setContentAreaFilled(false);

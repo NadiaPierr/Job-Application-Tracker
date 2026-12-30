@@ -11,7 +11,7 @@ import javax.swing.JMenuItem;
 import javax.swing.UIManager;
 
 enum TrackerIcon implements Icon {
-    DATA, BACKUP, RESTORE, CSV, CHART, CALENDAR, ADD, SUN, MOON, FILTER, DOCUMENT, ATTACHMENT, NOTE, BRIEFCASE, ARCHIVE, MORE, CHECK, ALERT, CHEVRON;
+    DATA, BACKUP, RESTORE, CSV, CHART, CALENDAR, ADD, SUN, MOON, FILTER, DOCUMENT, ATTACHMENT, NOTE, BRIEFCASE, ARCHIVE, MORE, CHECK, ALERT, CHEVRON, BELL;
 
     @Override public int getIconWidth() { return 16; }
     @Override public int getIconHeight() { return 16; }
@@ -130,6 +130,16 @@ enum TrackerIcon implements Icon {
                 icon.fillOval(17, 10, 4, 4);
             }
             case CHEVRON -> line(icon, 6, 10, 12, 16, 18, 10);
+            case BELL -> {
+                Path2D bell = new Path2D.Double();
+                bell.moveTo(4, 17);
+                bell.curveTo(6, 15, 6, 13, 6, 10);
+                bell.curveTo(6, 1, 18, 1, 18, 10);
+                bell.curveTo(18, 13, 18, 15, 20, 17);
+                bell.closePath();
+                icon.draw(bell);
+                line(icon, 10, 21, 14, 21);
+            }
             case CHECK -> line(icon, 5, 12, 10, 17, 19, 7);
             case ALERT -> {
                 icon.drawOval(3, 3, 18, 18);

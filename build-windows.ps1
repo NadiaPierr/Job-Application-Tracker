@@ -1,4 +1,8 @@
-param([string]$JdkHome)
+param(
+    [string]$JdkHome,
+    # Also operates the real windows with temporary data, which takes about a minute.
+    [switch]$WindowTests
+)
 
 $ErrorActionPreference = 'Stop'
 if (!$JdkHome) {
@@ -25,8 +29,9 @@ $fingerprint = (@(
     (Get-FileHash -LiteralPath (Join-Path $jdkBin '../release')).Hash
     $sources + $tests | ForEach-Object { "$($_.Name):$((Get-FileHash -LiteralPath $_.FullName).Hash)" }
 )) -join '|'
-if ((Test-Path -LiteralPath $executable) -and (Test-Path -LiteralPath $stamp) -and
-    (Get-Content -LiteralPath $stamp -Raw).Trim() -eq $fingerprint) {
+$upToDate = (Test-Path -LiteralPath $executable) -and (Test-Path -LiteralPath $stamp) -and
+    (Get-Content -LiteralPath $stamp -Raw).Trim() -eq $fingerprint
+if ($upToDate -and !$WindowTests) {
     Write-Output "Executable is up to date at $executable"
     return
 }
@@ -47,6 +52,14 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Test compilation failed.' }
     & (Join-Path $jdkBin 'java.exe') -cp "$classes;$testClasses" TrackerTests
     if ($LASTEXITCODE -ne 0) { throw 'Tests failed.' }
+    if ($WindowTests) {
+        & (Join-Path $jdkBin 'java.exe') -cp "$classes;$testClasses" WindowTests (Join-Path $dist 'window-tests')
+        if ($LASTEXITCODE -ne 0) { throw 'Window tests failed.' }
+        if ($upToDate) {
+            Write-Output "Executable is up to date at $executable"
+            return
+        }
+    }
 
     $version = & (Join-Path $jdkBin 'java.exe') -cp $classes App --version
     if ($LASTEXITCODE -ne 0 -or $version -notmatch '^\d+\.\d+\.\d+$') {

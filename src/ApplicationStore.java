@@ -3,6 +3,7 @@ import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -89,7 +90,7 @@ final class ApplicationStore {
                     properties.getProperty("notes", ""),
                     properties.getProperty("appliedOn") == null ? null
                             : LocalDate.parse(properties.getProperty("appliedOn")),
-                    readActivity(properties));
+                    readActivity(properties, metadata.getParent().getFileName().toString()));
         } catch (RuntimeException exception) {
             throw new IOException("Invalid application data in " + metadata, exception);
         }
@@ -132,7 +133,7 @@ final class ApplicationStore {
         }
     }
 
-    private static ApplicationActivity readActivity(Properties properties) {
+    private static ApplicationActivity readActivity(Properties properties, String jobId) {
         List<ApplicationActivity.StatusChange> changes = new ArrayList<>();
         int changeCount = entryCount(properties, "statusChanges", 3);
         for (int index = 0; index < changeCount; index++) {
@@ -146,13 +147,25 @@ final class ApplicationStore {
         for (int index = 0; index < interviewCount; index++) {
             String key = "interview." + index + ".";
             String link = required(properties, key + "link");
+            String time = required(properties, key + "time");
+            String round = required(properties, key + "round");
+            String id = properties.getProperty(key + "id");
             interviews.add(new ApplicationActivity.Interview(
-                    LocalDateTime.parse(required(properties, key + "time")),
-                    required(properties, key + "round"),
+                    // Records from before 0.27 have no ID. This one matches their earlier calendar exports.
+                    id != null ? UUID.fromString(id) : UUID.nameUUIDFromBytes(
+                            (jobId + "\n" + time + "\n" + round).getBytes(StandardCharsets.UTF_8)),
+                    LocalDateTime.parse(time),
+                    Integer.parseInt(properties.getProperty(key + "minutes",
+                            Integer.toString(ApplicationActivity.Interview.DEFAULT_MINUTES))),
+                    round,
                     link.isEmpty() ? null : JobApplication.postingLink(link),
                     required(properties, key + "notes")));
         }
         return new ApplicationActivity(properties.getProperty("company", ""), properties.getProperty("contact", ""),
+                new JobTerms(properties.getProperty("location", ""),
+                        properties.getProperty("workplace") == null ? null
+                                : JobTerms.Workplace.valueOf(properties.getProperty("workplace")),
+                        properties.getProperty("salary", "")),
                 Boolean.parseBoolean(properties.getProperty("archived", "false")), changes, interviews);
     }
 
@@ -167,6 +180,11 @@ final class ApplicationStore {
     private static void writeActivity(Properties properties, ApplicationActivity activity) {
         properties.setProperty("company", activity.company());
         properties.setProperty("contact", activity.contact());
+        properties.setProperty("location", activity.terms().location());
+        if (activity.terms().workplace() != null) {
+            properties.setProperty("workplace", activity.terms().workplace().name());
+        }
+        properties.setProperty("salary", activity.terms().salary());
         properties.setProperty("archived", Boolean.toString(activity.archived()));
         properties.setProperty("statusChanges", Integer.toString(activity.statusChanges().size()));
         for (int index = 0; index < activity.statusChanges().size(); index++) {
@@ -180,7 +198,9 @@ final class ApplicationStore {
         for (int index = 0; index < activity.interviews().size(); index++) {
             String key = "interview." + index + ".";
             var interview = activity.interviews().get(index);
+            properties.setProperty(key + "id", interview.id().toString());
             properties.setProperty(key + "time", interview.scheduledAt().toString());
+            properties.setProperty(key + "minutes", Integer.toString(interview.minutes()));
             properties.setProperty(key + "round", interview.round());
             properties.setProperty(key + "link", interview.meetingLink() == null ? "" : interview.meetingLink().toString());
             properties.setProperty(key + "notes", interview.notes());

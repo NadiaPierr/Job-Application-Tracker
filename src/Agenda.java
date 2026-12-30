@@ -37,6 +37,12 @@ final class Agenda {
 
     private Agenda() {}
 
+    /** Leaves out overdue follow-ups, which have no use in a calendar. */
+    static List<Entry> upcoming(List<JobApplication> records, LocalDateTime now) {
+        return entries(records, now).stream()
+                .filter(entry -> entry.group(now.toLocalDate()) != Group.OVERDUE).toList();
+    }
+
     static List<Entry> entries(List<JobApplication> records, LocalDateTime now) {
         var entries = new ArrayList<Entry>();
         for (JobApplication job : records) {

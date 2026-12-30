@@ -13,6 +13,8 @@ import javax.swing.plaf.basic.BasicComboBoxUI;
 
 /** A flat drop-down with a plain arrow. Swing creates it by name, so it must be public. */
 public final class FlatComboBoxUI extends BasicComboBoxUI {
+    private static final int VALUE_INDENT = 8;
+
     public static ComponentUI createUI(JComponent component) {
         return new FlatComboBoxUI();
     }
@@ -34,6 +36,17 @@ public final class FlatComboBoxUI extends BasicComboBoxUI {
     public void paintCurrentValueBackground(Graphics graphics, Rectangle bounds, boolean focused) {
         graphics.setColor(comboBox.getBackground());
         graphics.fillRect(bounds.x, bounds.y, bounds.width, bounds.height);
+    }
+
+    // Indents the value of a box that cannot be typed in, to line up with text fields.
+    @Override
+    public void paintCurrentValue(Graphics graphics, Rectangle bounds, boolean focused) {
+        if (focused && !isPopupVisible(comboBox)) {
+            graphics.setColor(listBox.getSelectionBackground());
+            graphics.fillRect(bounds.x, bounds.y, bounds.width, bounds.height);
+        }
+        super.paintCurrentValue(graphics, new Rectangle(bounds.x + VALUE_INDENT, bounds.y,
+                bounds.width - VALUE_INDENT, bounds.height), focused);
     }
 
     @SuppressWarnings("serial")

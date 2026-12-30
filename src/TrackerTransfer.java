@@ -3,6 +3,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.time.ZonedDateTime;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashSet;
@@ -170,7 +171,7 @@ final class TrackerTransfer {
             try (var output = Files.newBufferedWriter(temporary, StandardCharsets.UTF_8)) {
                 output.write("\uFEFF");
                 output.write("Title,Link,Source,Posted on,Status,Category,Follow-up date,Notes,Last checked,"
-                        + "Last check result,Applied on,Company,Recruiter or contact,Archived\r\n");
+                        + "Last check result,Applied on,Company,Recruiter or contact,Archived,Location,Workplace,Salary\r\n");
                 synchronized (store) {
                     var listing = store.scan();
                     damaged.addAll(listing.damaged());
@@ -187,7 +188,9 @@ final class TrackerTransfer {
                                         job.notes, last == null ? "" : last.checkedAt().toString(),
                                         !readable ? "History unavailable" : last == null ? "" : last.result().summary(), job.formattedAppliedDate(),
                                         job.activity.company(), job.activity.contact(),
-                                        job.activity.archived() ? "Yes" : "No").stream()
+                                        job.activity.archived() ? "Yes" : "No",
+                                        job.activity.terms().location(), job.activity.terms().workplaceLabel(),
+                                        job.activity.terms().salary()).stream()
                                 .map(TrackerTransfer::csvField).collect(Collectors.joining(",")));
                         output.write("\r\n");
                     }
@@ -195,6 +198,23 @@ final class TrackerTransfer {
             }
         });
         return new Omitted(damaged.size(), damagedHistories.size());
+    }
+
+    record CalendarExport(int interviews, int followUps, Omitted omitted) {
+        String message() {
+            return interviews + (interviews == 1 ? " interview" : " interviews") + " and "
+                    + followUps + (followUps == 1 ? " follow-up." : " follow-ups.") + omitted.message();
+        }
+    }
+
+    /** Exports upcoming interviews and follow-ups from active applications. */
+    CalendarExport exportCalendar(Path destination, ZonedDateTime now) throws IOException {
+        var listing = store.scan();
+        var entries = Agenda.upcoming(listing.applications(), now.toLocalDateTime());
+        writeExport(destination, temporary ->
+                Files.writeString(temporary, CalendarFile.format(entries, now.getZone(), now.toInstant())));
+        int interviews = (int) entries.stream().filter(entry -> entry.interview() != null).count();
+        return new CalendarExport(interviews, entries.size() - interviews, new Omitted(listing.damaged().size(), 0));
     }
 
     private static String csvField(String value) {

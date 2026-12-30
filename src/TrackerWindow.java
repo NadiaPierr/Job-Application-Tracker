@@ -8,24 +8,39 @@ import java.awt.FlowLayout;
 import java.awt.Font;
 import java.awt.Rectangle;
 import java.awt.Toolkit;
+import java.awt.datatransfer.DataFlavor;
 import java.awt.datatransfer.StringSelection;
+import java.awt.datatransfer.UnsupportedFlavorException;
+import java.awt.dnd.DropTargetAdapter;
+import java.awt.dnd.DropTargetDragEvent;
+import java.awt.dnd.DropTargetDropEvent;
+import java.awt.dnd.DropTargetEvent;
 import java.awt.event.FocusEvent;
 import java.awt.event.FocusListener;
 import java.awt.event.InputEvent;
 import java.awt.event.KeyEvent;
 import java.awt.event.MouseAdapter;
 import java.awt.event.MouseEvent;
+import java.awt.event.WindowAdapter;
+import java.awt.event.WindowEvent;
+import java.io.File;
 import java.io.IOException;
+import java.net.URI;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Objects;
+import java.util.TooManyListenersException;
 import java.util.EnumMap;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Callable;
+import java.util.function.Supplier;
 import java.util.prefs.Preferences;
 import javax.swing.*;
 import javax.swing.event.DocumentEvent;
@@ -41,6 +56,7 @@ final class TrackerWindow {
     private final TrackerUi widgets = new TrackerUi(
             preferences.getBoolean("darkTheme", false) ? TrackerTheme.DARK : TrackerTheme.LIGHT);
     private final ApplicationStore store;
+    private final Supplier<String> clipboard;
     private final JFrame frame = new JFrame("Job Application Tracker " + App.VERSION);
     private final DefaultListModel<JobApplication> jobs = new DefaultListModel<>();
     @SuppressWarnings("serial")
@@ -60,10 +76,12 @@ final class TrackerWindow {
     private final JButton clearFilters = widgets.linkButton("Clear search and filters");
     private final Map<ApplicationStatus, JToggleButton> statusFilters = new EnumMap<>(ApplicationStatus.class);
     private final JToggleButton allStatuses = widgets.chip("All");
-    /** The status, category, and archive filters. A null status or category matches everything. */
+    /** The status, category, workplace, and archive filters. A null value matches everything. */
     private ApplicationStatus statusFilter;
     private String categoryFilter;
+    private JobTerms.Workplace workplaceFilter;
     private boolean groupBySource;
+    private ApplicationOrder order = ApplicationOrder.named(preferences.get("listOrder", ""));
     private boolean archivedView;
     private final JTextField search = widgets.input();
     private List<JobApplication> records = List.of();
@@ -95,12 +113,15 @@ final class TrackerWindow {
     private final JButton nextPrimary = widgets.button("", true);
     private final JButton nextSecondary = widgets.button("", false);
     private NextStep nextStep;
+    /** The follow-up date offered in the next step, or null. */
+    private LocalDate suggestedFollowUp;
     private final JTextArea notes = new JTextArea();
     private final JLabel attachmentsHeading = sectionHeading("Attachments", TrackerIcon.ATTACHMENT);
     private final JPanel undoBar = new JPanel(new BorderLayout(12, 0));
     private final JLabel undoMessage = new JLabel();
     private JobApplication undoable;
     private JScrollPane detailScroller;
+    private final JSplitPane split;
     private UUID shownId;
     private final JButton more = widgets.button("", false);
     private final JButton openPosting = widgets.button("Open posting", false);
@@ -112,12 +133,23 @@ final class TrackerWindow {
     private boolean copyingFile;
     /** The application whose posting is being checked, or null. */
     private UUID checkingId;
+    /** Jobs that Check postings left out because their site was limiting visits. */
+    private final java.util.Set<UUID> postponedChecks = new java.util.HashSet<>();
+    private final Reminders reminders;
     private JPanel selectedDetails;
     private final DefaultListCellRenderer attachmentRenderer = new DefaultListCellRenderer();
 
     TrackerWindow(ApplicationStore store) {
+        this(store, TrackerWindow::clipboardText, Tray.system());
+    }
+
+    /** The tray is null when the system has none. */
+    TrackerWindow(ApplicationStore store, Supplier<String> clipboard, Tray tray) {
         this.store = store;
-        frame.setDefaultCloseOperation(JFrame.EXIT_ON_CLOSE);
+        this.clipboard = clipboard;
+        reminders = new Reminders(preferences, tray, SingleInstance.key(store.root()), () -> records,
+                this::bringToFront, this::exit);
+        frame.setDefaultCloseOperation(WindowConstants.DO_NOTHING_ON_CLOSE);
         agenda = new AgendaPanel(widgets, agendaActions());
 
         JButton addJob = widgets.button("Add application", true);
@@ -163,7 +195,8 @@ final class TrackerWindow {
         });
 
         pages.setOpaque(false);
-        pages.add(applicationsPage(), Page.APPLICATIONS.name());
+        split = applicationsPage();
+        pages.add(split, Page.APPLICATIONS.name());
         pages.add(agenda, Page.AGENDA.name());
         JPanel main = new JPanel(new BorderLayout(0, 12));
         main.setOpaque(false);
@@ -179,6 +212,53 @@ final class TrackerWindow {
         frame.setMinimumSize(new Dimension(960, 580));
         frame.setSize(1240, 780);
         frame.setLocationRelativeTo(null);
+        WindowPlacement.restore(preferences, frame, split);
+        frame.addWindowListener(new WindowAdapter() {
+            @Override public void windowClosing(WindowEvent event) {
+                WindowPlacement.save(preferences, frame, split);
+                if (reminders.hideOnClose()) {
+                    frame.setVisible(false);
+                } else {
+                    System.exit(0);
+                }
+            }
+        });
+    }
+
+    /** Shows the window again, such as from the notification area or when the app is started twice. */
+    void bringToFront(boolean showAgenda) {
+        boolean hidden = !frame.isVisible();
+        frame.setVisible(true);
+        frame.setExtendedState(frame.getExtendedState() & ~JFrame.ICONIFIED);
+        frame.toFront();
+        if (openDialog()) {
+            return;
+        }
+        if (hidden) {
+            // Dates move on while the window is hidden.
+            JobApplication selected = applications.getSelectedValue();
+            reload(selected == null ? null : selected.id);
+        }
+        if (showAgenda) {
+            showPage(Page.AGENDA);
+        }
+    }
+
+    private boolean openDialog() {
+        return java.util.Arrays.stream(frame.getOwnedWindows())
+                .anyMatch(window -> window instanceof JDialog && window.isVisible());
+    }
+
+    private void exit() {
+        if (openDialog()) {
+            // It can hold unsaved text.
+            bringToFront(false);
+            return;
+        }
+        if (frame.isVisible()) {
+            WindowPlacement.save(preferences, frame, split);
+        }
+        System.exit(0);
     }
 
     private boolean darkTheme() {
@@ -206,7 +286,16 @@ final class TrackerWindow {
         JButton performance = widgets.navigationButton("Source performance", TrackerIcon.CHART);
         performance.addActionListener(event -> SourcePerformanceDialog.show(frame, widgets, records));
         sidebar.add(performance);
+        sidebar.add(Box.createVerticalStrut(2));
+        JButton postings = widgets.navigationButton("Check postings", TrackerIcon.CHECK);
+        postings.setToolTipText("Find saved jobs whose posting has closed");
+        postings.addActionListener(event -> checkPostings());
+        sidebar.add(postings);
         sidebar.add(Box.createVerticalGlue());
+        JButton reminderMenu = widgets.navigationButton("Reminders", TrackerIcon.BELL);
+        reminderMenu.addActionListener(event -> TrackerUi.showMenu(reminders.menu(), reminderMenu));
+        sidebar.add(reminderMenu);
+        sidebar.add(Box.createVerticalStrut(2));
         JButton data = widgets.navigationButton("Backup and export", TrackerIcon.DATA);
         data.addActionListener(event -> TrackerUi.showMenu(dataMenu(), data));
         sidebar.add(data);
@@ -315,7 +404,8 @@ final class TrackerWindow {
         split.setBorder(BorderFactory.createEmptyBorder());
         split.setOpaque(false);
         split.setDividerSize(12);
-        split.setResizeWeight(0.25);
+        // Keep the chosen list width when the window changes size.
+        split.setResizeWeight(0);
         split.setDividerLocation(310);
         return split;
     }
@@ -326,6 +416,24 @@ final class TrackerWindow {
         addCategoryChoice(menu, group, "All categories", null);
         addCategoryChoice(menu, group, JobApplication.categoryLabel(""), "");
         categories().forEach(value -> addCategoryChoice(menu, group, value, value));
+        menu.addSeparator();
+        ButtonGroup workplaces = new ButtonGroup();
+        addWorkplaceChoice(menu, workplaces, "Any workplace", null);
+        for (JobTerms.Workplace value : JobTerms.Workplace.values()) {
+            addWorkplaceChoice(menu, workplaces, value.toString(), value);
+        }
+        menu.addSeparator();
+        ButtonGroup orders = new ButtonGroup();
+        for (ApplicationOrder value : ApplicationOrder.values()) {
+            JRadioButtonMenuItem choice = new JRadioButtonMenuItem(value.toString(), order == value);
+            choice.addActionListener(event -> {
+                order = value;
+                preferences.put("listOrder", value.name());
+                refreshFilters();
+            });
+            orders.add(choice);
+            menu.add(choice);
+        }
         menu.addSeparator();
         JCheckBoxMenuItem grouping = new JCheckBoxMenuItem("Group by source", groupBySource);
         grouping.addActionListener(event -> {
@@ -346,6 +454,16 @@ final class TrackerWindow {
         menu.add(choice);
     }
 
+    private void addWorkplaceChoice(JPopupMenu menu, ButtonGroup group, String caption, JobTerms.Workplace value) {
+        JRadioButtonMenuItem choice = new JRadioButtonMenuItem(caption, workplaceFilter == value);
+        choice.addActionListener(event -> {
+            workplaceFilter = value;
+            refreshFilters();
+        });
+        group.add(choice);
+        menu.add(choice);
+    }
+
     private void filterByStatus(ApplicationStatus value) {
         statusFilter = value;
         refreshFilters();
@@ -354,6 +472,7 @@ final class TrackerWindow {
     private void clearFilters() {
         statusFilter = null;
         categoryFilter = null;
+        workplaceFilter = null;
         search.setText("");
         refreshFilters();
     }
@@ -428,7 +547,33 @@ final class TrackerWindow {
     }
 
     private void showApplicationForm(JobApplication existing) {
-        open(ApplicationForm.show(frame, widgets, store, categories(), existing));
+        open(ApplicationForm.show(frame, widgets, store, categories(), existing,
+                existing == null ? newCopiedLink() : null));
+    }
+
+    /** The link on the clipboard, or null when there is none or it is already saved. */
+    private URI newCopiedLink() {
+        URI link = ApplicationForm.copiedLink(clipboard.get());
+        return link == null || records.stream().anyMatch(job -> job.matchesLink(link)) ? null : link;
+    }
+
+    /** The text on the clipboard, or null when there is none or it cannot be read. */
+    private static String clipboardText() {
+        try {
+            return (String) Toolkit.getDefaultToolkit().getSystemClipboard().getData(DataFlavor.stringFlavor);
+        } catch (IOException | UnsupportedFlavorException | IllegalStateException exception) {
+            return null;
+        }
+    }
+
+    private void checkPostings() {
+        JobApplication selected = applications.getSelectedValue();
+        JobApplication opened = PostingSweepDialog.show(frame, widgets, store, records, postponedChecks);
+        if (opened != null) {
+            open(opened);
+        } else {
+            reload(selected == null ? null : selected.id);
+        }
     }
 
     private void open(JobApplication job) {
@@ -470,6 +615,7 @@ final class TrackerWindow {
         reload(null);
         applications.requestFocusInWindow();
         backUpAutomatically();
+        reminders.start();
     }
 
     private void backUpAutomatically() {
@@ -508,20 +654,36 @@ final class TrackerWindow {
         JMenuItem backup = new JMenuItem("Create backup ZIP", TrackerIcon.BACKUP);
         JMenuItem restore = new JMenuItem("Restore backup ZIP", TrackerIcon.RESTORE);
         JMenuItem csv = new JMenuItem("Export CSV", TrackerIcon.CSV);
+        JMenuItem calendar = new JMenuItem("Export calendar", TrackerIcon.CALENDAR);
+        calendar.setToolTipText("Save upcoming interviews and follow-ups for a calendar app");
         backup.addActionListener(event -> transferData("Create backup ZIP", "zip", false));
         restore.addActionListener(event -> transferData("Restore backup ZIP", "zip", true));
         csv.addActionListener(event -> transferData("Export CSV", "csv", false));
+        calendar.addActionListener(event -> exportCalendar());
         data.add(backup);
         data.add(restore);
         data.addSeparator();
         data.add(csv);
+        data.add(calendar);
         return data;
+    }
+
+    private void exportCalendar() {
+        if (Agenda.upcoming(records, LocalDateTime.now()).isEmpty()) {
+            TrackerDialog.message(frame, widgets, "Export calendar",
+                    "There are no upcoming interviews or follow-ups to export.");
+            return;
+        }
+        transferData("Export calendar", "ics", false);
     }
 
     private void transferData(String action, String extension, boolean restoring) {
         JFileChooser chooser = new JFileChooser();
         if (restoring && java.nio.file.Files.isDirectory(AutomaticBackup.directory(store))) {
             chooser.setCurrentDirectory(AutomaticBackup.directory(store).toFile());
+        }
+        if (extension.equals("ics")) {
+            chooser.setSelectedFile(new java.io.File("job-applications.ics"));
         }
         chooser.setDialogTitle(action);
         chooser.setFileFilter(new FileNameExtensionFilter(extension.toUpperCase(java.util.Locale.ROOT) + " files",
@@ -545,6 +707,11 @@ final class TrackerWindow {
                         + " records already in this tracker."
                         + (result.damagedHistories() == 0 ? "" : "\nRestored without their damaged posting check history: "
                                 + result.damagedHistories() + ".");
+            }
+            if (extension.equals("ics")) {
+                return "Saved " + file.getFileName() + " with "
+                        + transfer.exportCalendar(file, java.time.ZonedDateTime.now()).message()
+                        + "\n\nImport this file in your calendar app.";
             }
             var omitted = extension.equals("zip") ? transfer.backup(file) : transfer.exportCsv(file);
             return "Saved " + file.getFileName() + "." + omitted.message();
@@ -605,6 +772,7 @@ final class TrackerWindow {
             // Changing the text must not scroll the details. A theme change replaces the caret, so set this again.
             ((DefaultCaret) notes.getCaret()).setUpdatePolicy(DefaultCaret.NEVER_UPDATE);
             notes.setForeground(widgets.theme().ink);
+            TrackerUi.passDrops(notes);
             highlightNotes(false);
         });
         notes.addFocusListener(new FocusListener() {
@@ -632,6 +800,7 @@ final class TrackerWindow {
             attachments.setBackground(widgets.theme().surface);
             attachments.setSelectionBackground(widgets.theme().selected);
             attachments.setSelectionForeground(widgets.theme().ink);
+            TrackerUi.passDrops(attachments);
         });
         attachments.getAccessibleContext().setAccessibleName("Attachments");
         attachments.setCellRenderer((list, path, index, selected, focused) -> {
@@ -652,6 +821,7 @@ final class TrackerWindow {
         removeFile.getAccessibleContext().setAccessibleName("Remove attachment");
         attachments.add(fileActions);
         addFile.setIcon(TrackerIcon.ADD);
+        addFile.setToolTipText("You can also drop files anywhere on these details");
         attachments.addListSelectionListener(event -> showFileActions());
         addFile.addActionListener(event -> addAttachment());
         openFile.addActionListener(event -> openAttachment());
@@ -700,6 +870,7 @@ final class TrackerWindow {
         TrackerUi.style(company, () -> {
             company.setBackground(widgets.theme().surface);
             company.setForeground(widgets.theme().muted);
+            TrackerUi.passDrops(company);
         });
         JPanel employer = new JPanel(new BorderLayout(12, 0));
         employer.setOpaque(false);
@@ -710,6 +881,7 @@ final class TrackerWindow {
         JPanel details = widgets.card(18);
         details.add(identity, BorderLayout.NORTH);
         details.add(scroller, BorderLayout.CENTER);
+        acceptFiles(details);
         return details;
     }
 
@@ -728,6 +900,9 @@ final class TrackerWindow {
                     : records.stream().noneMatch(job -> job.category.equals(categoryFilter)))) {
                 categoryFilter = null;
             }
+            if (workplaceFilter != null && target != null && target.activity.terms().workplace() != workplaceFilter) {
+                workplaceFilter = null;
+            }
             refreshAgenda();
             showFilteredApplications(selectedId);
             if (!listing.damaged().equals(reportedDamage)) {
@@ -745,12 +920,17 @@ final class TrackerWindow {
     private void showFilteredApplications(UUID selectedId) {
         var candidates = records.stream().filter(job -> job.activity.archived() == archivedView
                 && (categoryFilter == null || categoryFilter.equals(job.category))
+                && (workplaceFilter == null || job.activity.terms().workplace() == workplaceFilter)
                 && job.matchesSearch(search.getText())).toList();
         showFilters(candidates);
         jobs.clear();
         int selected = 0;
-        for (JobApplication job : groupBySource
-                ? candidates.stream().sorted(JobApplication.BY_SOURCE).toList() : candidates) {
+        var sorting = order.comparator(LocalDateTime.now());
+        if (groupBySource) {
+            sorting = Comparator.comparing((JobApplication job) -> job.source, String.CASE_INSENSITIVE_ORDER)
+                    .thenComparing(sorting);
+        }
+        for (JobApplication job : candidates.stream().sorted(sorting).toList()) {
             if (statusFilter == null || job.status == statusFilter) {
                 if (job.id.equals(selectedId)) {
                     selected = jobs.size();
@@ -777,9 +957,10 @@ final class TrackerWindow {
             // Keep the active filter so that it can be seen and cleared.
             chip.setVisible(count > 0 || statusFilter == value);
         });
-        int active = (categoryFilter == null ? 0 : 1) + (groupBySource ? 1 : 0);
+        int active = (categoryFilter == null ? 0 : 1) + (workplaceFilter == null ? 0 : 1) + (groupBySource ? 1 : 0);
         moreFilters.setText(active == 0 ? "More filters" : "More filters (" + active + ")");
-        clearFilters.setVisible(statusFilter != null || categoryFilter != null || !search.getText().isBlank());
+        clearFilters.setVisible(statusFilter != null || categoryFilter != null || workplaceFilter != null
+                || !search.getText().isBlank());
     }
 
     private void showSelection() {
@@ -837,7 +1018,9 @@ final class TrackerWindow {
                 try {
                     PostingCheck result = get();
                     try {
-                        store.recordCheck(job, result);
+                        if (!result.limited()) {
+                            store.recordCheck(job, result);
+                        }
                         showFacts(applications.getSelectedValue());
                     } catch (IOException exception) {
                         showError("Could not save the posting check to history. " + exception.getMessage());
@@ -945,6 +1128,8 @@ final class TrackerWindow {
             LocalDate today = LocalDate.now();
             addFact("Applied on", job.formattedAppliedDate());
             addFact("Posted on", job.postedLabel(today));
+            addFact("Location", job.activity.terms().place());
+            addFact("Salary", job.activity.terms().salary());
             addFact("Source", job.source);
             addFact("Category", job.category);
             addFact("Recruiter / contact", job.activity.contact());
@@ -1041,6 +1226,7 @@ final class TrackerWindow {
         nextHeading.setText(nextStep.heading());
         nextHeading.setToolTipText(nextStep.heading());
         nextDetail.setText(nextStep.detail());
+        suggestedFollowUp = null;
         switch (nextStep.kind()) {
             case INTERVIEW -> {
                 nextPrimary.setText("Open meeting link");
@@ -1050,9 +1236,20 @@ final class TrackerWindow {
                 nextPrimary.setText("Mark done");
                 nextSecondary.setText("Change date");
             }
-            case NONE -> {
+            case QUIET -> {
                 nextPrimary.setText("Schedule follow-up");
-                nextSecondary.setText("Add interview");
+                nextSecondary.setText("Mark as rejected");
+            }
+            case NONE -> {
+                suggestedFollowUp = NextStep.suggestedFollowUp(job, nextStep.today());
+                if (suggestedFollowUp == null) {
+                    nextPrimary.setText("Schedule follow-up");
+                    nextSecondary.setText("Add interview");
+                } else {
+                    nextDetail.setText("Pick a day to follow up with the employer.");
+                    nextPrimary.setText("Follow up on " + JobApplication.formatPostingDate(suggestedFollowUp));
+                    nextSecondary.setText("Choose another date");
+                }
             }
             case ARCHIVED -> { }
         }
@@ -1089,8 +1286,18 @@ final class TrackerWindow {
                     editFollowUp(job);
                 }
             }
-            case NONE -> {
+            case QUIET -> {
                 if (primary) {
+                    editFollowUp(job);
+                } else {
+                    changeStatus(ApplicationStatus.REJECTED);
+                }
+            }
+            case NONE -> {
+                if (primary && suggestedFollowUp != null) {
+                    saveWithUndo(job, job.withFollowUp(suggestedFollowUp, job.notes), "Follow-up for " + job.title
+                            + " set for " + JobApplication.formatPostingDate(suggestedFollowUp) + ".");
+                } else if (primary || suggestedFollowUp != null) {
                     editFollowUp(job);
                 } else {
                     editInterviews(job);
@@ -1204,25 +1411,96 @@ final class TrackerWindow {
         if (job == null || chooser.showOpenDialog(frame) != JFileChooser.APPROVE_OPTION) {
             return;
         }
-        Path sourceFile = chooser.getSelectedFile().toPath();
+        attach(job, List.of(chooser.getSelectedFile().toPath()));
+    }
+
+    /** Attaches files dropped anywhere on the details. */
+    @SuppressWarnings("serial")
+    private void acceptFiles(JPanel details) {
+        details.setTransferHandler(new TransferHandler() {
+            @Override
+            public boolean canImport(TransferSupport support) {
+                if (!canAttach() || !support.isDataFlavorSupported(DataFlavor.javaFileListFlavor)) {
+                    return false;
+                }
+                if (support.isDrop()) {
+                    if ((support.getSourceDropActions() & COPY) == 0) {
+                        return false;
+                    }
+                    // Never move the original file.
+                    support.setDropAction(COPY);
+                }
+                return true;
+            }
+
+            @Override
+            public boolean importData(TransferSupport support) {
+                if (!canImport(support)) {
+                    return false;
+                }
+                try {
+                    List<?> dropped = (List<?>) support.getTransferable().getTransferData(DataFlavor.javaFileListFlavor);
+                    attach(applications.getSelectedValue(),
+                            dropped.stream().map(file -> ((File) file).toPath()).toList());
+                    return true;
+                } catch (IOException | UnsupportedFlavorException exception) {
+                    return false;
+                }
+            }
+        });
+        try {
+            details.getDropTarget().addDropTargetListener(new DropTargetAdapter() {
+                @Override public void dragEnter(DropTargetDragEvent event) {
+                    highlight(canAttach() && event.isDataFlavorSupported(DataFlavor.javaFileListFlavor));
+                }
+                @Override public void dragExit(DropTargetEvent event) { highlight(false); }
+                @Override public void drop(DropTargetDropEvent event) { highlight(false); }
+
+                private void highlight(boolean ready) {
+                    details.setBorder(BorderFactory.createCompoundBorder(
+                            BorderFactory.createLineBorder(ready ? widgets.theme().accent : widgets.theme().border, ready ? 2 : 1),
+                            BorderFactory.createEmptyBorder(ready ? 17 : 18, ready ? 17 : 18, ready ? 17 : 18, ready ? 17 : 18)));
+                }
+            });
+        } catch (TooManyListenersException exception) {
+            throw new IllegalStateException(exception);
+        }
+    }
+
+    private boolean canAttach() {
+        return applications.getSelectedValue() != null && !copyingFile;
+    }
+
+    private void attach(JobApplication job, List<Path> sources) {
         copyingFile = true;
-        addFile.setText("Copying file...");
+        addFile.setText(sources.size() == 1 ? "Copying file..." : "Copying files...");
         updateControls();
         // Copy large files without blocking the window.
-        new SwingWorker<Void, Void>() {
+        new SwingWorker<List<String>, Void>() {
             @Override
-            protected Void doInBackground() throws IOException {
-                store.addAttachment(job, sourceFile);
-                return null;
+            protected List<String> doInBackground() {
+                List<String> problems = new ArrayList<>();
+                for (Path source : sources) {
+                    try {
+                        store.addAttachment(job, source);
+                    } catch (IOException exception) {
+                        problems.add(Files.isDirectory(source)
+                                ? source.getFileName() + " is a folder. Attach its files instead." : exception.getMessage());
+                    }
+                }
+                return problems;
             }
 
             @Override
             protected void done() {
                 try {
-                    get();
+                    List<String> problems = get();
                     JobApplication selected = applications.getSelectedValue();
                     if (selected != null && job.id.equals(selected.id)) {
                         refreshAttachments(job);
+                    }
+                    if (!problems.isEmpty()) {
+                        showError(String.join("\n", problems));
                     }
                 } catch (InterruptedException exception) {
                     Thread.currentThread().interrupt();
@@ -1303,7 +1581,8 @@ final class TrackerWindow {
                 JobApplication job, int index, boolean selected, boolean focused) {
             NextStep next = NextStep.of(job, LocalDateTime.now());
             jobTitle.setText(job.title);
-            company.setText(job.activity.company());
+            String place = job.activity.terms().place();
+            company.setText(job.activity.company() + (job.activity.company().isEmpty() || place.isEmpty() ? "" : "  |  ") + place);
             company.setVisible(!company.getText().isEmpty());
             status.show(job.status);
             boolean firstInSource = groupBySource && (index <= 0

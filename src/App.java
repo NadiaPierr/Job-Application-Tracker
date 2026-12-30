@@ -7,10 +7,11 @@ import java.time.LocalDateTime;
 import java.time.format.DateTimeParseException;
 import java.util.List;
 import java.util.Scanner;
+import java.util.concurrent.atomic.AtomicReference;
 import javax.swing.SwingUtilities;
 
 public class App {
-    static final String VERSION = "0.22.0";
+    static final String VERSION = "0.28.0";
 
     public static void main(String[] args) {
         if (args.length == 1 && "--version".equals(args[0])) {
@@ -48,7 +49,20 @@ public class App {
             }
             return;
         }
-        SwingUtilities.invokeLater(() -> new TrackerWindow(store).show());
+        var window = new AtomicReference<TrackerWindow>();
+        Path socket = Path.of(System.getProperty("java.io.tmpdir"),
+                "JobApplicationTracker-" + SingleInstance.key(store.root()) + ".sock");
+        if (!SingleInstance.claim(socket, () -> SwingUtilities.invokeLater(() -> {
+            if (window.get() != null) {
+                window.get().bringToFront(false);
+            }
+        }))) {
+            return;
+        }
+        SwingUtilities.invokeLater(() -> {
+            window.set(new TrackerWindow(store));
+            window.get().show();
+        });
     }
 
     private static Path defaultDataDirectory() {
@@ -189,6 +203,8 @@ public class App {
                         job.postingSummary(LocalDate.now()), JobApplication.categoryLabel(job.category));
                 System.out.println("Applied on: " + (job.appliedOn == null ? "—" : job.formattedAppliedDate()));
                 System.out.println("Company: " + job.activity.company());
+                System.out.println("Location: " + job.activity.terms().place());
+                System.out.println("Salary: " + job.activity.terms().salary());
                 System.out.println("Recruiter / contact: " + job.activity.contact());
                 List<Path> attachments = store.attachments(job);
                 System.out.println(attachments.isEmpty() ? "No attachments." : "Attachments:");

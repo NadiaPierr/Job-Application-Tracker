@@ -31,9 +31,12 @@ final class SourcePerformanceDialog {
         table.setIntercellSpacing(new Dimension(0, 1));
         table.setFillsViewportHeight(true);
         table.getTableHeader().setReorderingAllowed(false);
-        table.getColumnModel().getColumn(0).setPreferredWidth(230);
+        table.getColumnModel().getColumn(0).setPreferredWidth(190);
         table.getColumnModel().getColumn(0).setCellRenderer(padded(SwingConstants.LEADING));
         table.setDefaultRenderer(Integer.class, padded(SwingConstants.TRAILING));
+        table.setDefaultRenderer(SourcePerformance.Share.class, padded(SwingConstants.TRAILING));
+        table.getColumnModel().getColumn(PerformanceTable.REPLY_TIME).setCellRenderer(padded(SwingConstants.TRAILING,
+                value -> value == null ? "—" : days((Integer) value)));
         var header = table.getTableHeader().getDefaultRenderer();
         for (int column = 0; column < table.getColumnCount(); column++) {
             int alignment = column == 0 ? SwingConstants.LEADING : SwingConstants.TRAILING;
@@ -46,15 +49,27 @@ final class SourcePerformanceDialog {
             });
         }
         JScrollPane scroll = new JScrollPane(table);
-        scroll.setPreferredSize(new Dimension(580, 245));
+        scroll.setPreferredSize(new Dimension(660, 245));
+        JLabel overall = ui.heading(" ", 15);
+        JPanel results = new JPanel(new BorderLayout(0, 10));
+        results.setOpaque(false);
+        results.add(overall, BorderLayout.NORTH);
+        results.add(scroll, BorderLayout.CENTER);
         JLabel feedback = new JLabel();
         feedback.setFont(TrackerUi.BODY.deriveFont(13f));
         TrackerUi.style(feedback, () -> feedback.setForeground(ui.theme().muted));
         JPanel content = new JPanel(new BorderLayout(0, 12));
         content.setOpaque(false);
         content.add(dates, BorderLayout.NORTH);
-        content.add(scroll, BorderLayout.CENTER);
-        content.add(feedback, BorderLayout.SOUTH);
+        content.add(results, BorderLayout.CENTER);
+        JLabel explanation = new JLabel("A reply is an interview, offer, or rejection, timed from when you changed the status.");
+        explanation.setFont(TrackerUi.BODY.deriveFont(13f));
+        TrackerUi.style(explanation, () -> explanation.setForeground(ui.theme().muted));
+        JPanel notes = new JPanel(new GridLayout(0, 1, 0, 3));
+        notes.setOpaque(false);
+        notes.add(explanation);
+        notes.add(feedback);
+        content.add(notes, BorderLayout.SOUTH);
         TrackerDialog dialog = new TrackerDialog(owner, ui, "Source performance", content, 0);
 
         Runnable refresh = () -> {
@@ -67,6 +82,7 @@ final class SourcePerformanceDialog {
             }
             if (valid) {
                 model.setRows(SourcePerformance.summarize(records, start, end));
+                overall.setText(describe(SourcePerformance.total(records, start, end)));
                 feedback.setText(start == null && end == null
                         ? "Includes archived applications and applications without an applied date."
                         : "Includes archived applications. Only records with an applied date are counted.");
@@ -81,6 +97,22 @@ final class SourcePerformanceDialog {
         dialog.show();
     }
 
+    /** Returns text such as 12 applications, 5 replies (42%), typically after 9 days. */
+    static String describe(SourcePerformance.Row total) {
+        if (total.applied() == 0) {
+            return "No applications to count";
+        }
+        return total.applied() + (total.applied() == 1 ? " application, " : " applications, ")
+                + (total.replied() == 0 ? "no replies yet" : total.replied() + (total.replied() == 1 ? " reply (" : " replies (")
+                        + total.replies().percent() + "%)"
+                        + (total.replyDays() == null ? "" : ", typically " + (total.replyDays() == 0 ? "on the same day"
+                                : "after " + days(total.replyDays()))));
+    }
+
+    private static String days(int days) {
+        return days + (days == 1 ? " day" : " days");
+    }
+
     /** Reads an optional date and shows an error on its field when it is invalid. */
     private static LocalDate date(TrackerUi.FormField field, JTextField input) {
         try {
@@ -92,13 +124,17 @@ final class SourcePerformanceDialog {
         }
     }
 
-    @SuppressWarnings("serial")
     private static DefaultTableCellRenderer padded(int alignment) {
+        return padded(alignment, value -> value);
+    }
+
+    @SuppressWarnings("serial")
+    private static DefaultTableCellRenderer padded(int alignment, java.util.function.UnaryOperator<Object> text) {
         return new DefaultTableCellRenderer() {
             @Override
             public Component getTableCellRendererComponent(JTable table, Object value, boolean selected,
                     boolean focused, int row, int column) {
-                super.getTableCellRendererComponent(table, value, selected, false, row, column);
+                super.getTableCellRendererComponent(table, text.apply(value), selected, false, row, column);
                 setHorizontalAlignment(alignment);
                 setBorder(BorderFactory.createEmptyBorder(0, 8, 0, 8));
                 return this;
@@ -108,7 +144,8 @@ final class SourcePerformanceDialog {
 
     @SuppressWarnings("serial")
     private static final class PerformanceTable extends AbstractTableModel {
-        private final String[] columns = {"Source", "Applied", "Interviewed", "Offered"};
+        static final int REPLY_TIME = 3;
+        private final String[] columns = {"Source", "Applied", "Replied", "Reply time", "Interviewed", "Offered"};
         private List<SourcePerformance.Row> rows = List.of();
 
         void setRows(List<SourcePerformance.Row> rows) {
@@ -119,7 +156,9 @@ final class SourcePerformanceDialog {
         @Override public int getRowCount() { return rows.size(); }
         @Override public int getColumnCount() { return columns.length; }
         @Override public String getColumnName(int column) { return columns[column]; }
-        @Override public Class<?> getColumnClass(int column) { return column == 0 ? String.class : Integer.class; }
+        @Override public Class<?> getColumnClass(int column) {
+            return column == 0 ? String.class : column == 2 ? SourcePerformance.Share.class : Integer.class;
+        }
 
         @Override
         public Object getValueAt(int row, int column) {
@@ -127,8 +166,10 @@ final class SourcePerformanceDialog {
             return switch (column) {
                 case 0 -> result.source();
                 case 1 -> result.applied();
-                case 2 -> result.interviewed();
-                case 3 -> result.offered();
+                case 2 -> result.replies();
+                case REPLY_TIME -> result.replyDays();
+                case 4 -> result.interviewed();
+                case 5 -> result.offered();
                 default -> throw new IndexOutOfBoundsException(column);
             };
         }

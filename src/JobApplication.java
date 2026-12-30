@@ -143,7 +143,7 @@ final class JobApplication {
 
     boolean matchesSearch(String query) {
         String text = String.join(" ", title, source, categoryLabel(category), link.toString(),
-                activity.company(), activity.contact(), notes,
+                activity.company(), activity.contact(), activity.terms().place(), activity.terms().salary(), notes,
                 activity.interviews().stream().map(interview -> interview.round() + " " + interview.notes())
                         .collect(Collectors.joining(" ")));
         return text.toLowerCase(Locale.ROOT).contains(query.strip().toLowerCase(Locale.ROOT));

@@ -1,5 +1,53 @@
 # Changelog
 
+### 0.28.0
+
+- Added a workplace filter under **More filters**. The list also shows each job's location.
+- Added reminders for interviews and due follow-ups, with an option to keep the app running in the notification area.
+- **Source performance** now shows how many companies replied and how long they typically took.
+- Starting the app a second time shows the window that is already running with the same data.
+
+### 0.27.0
+
+- Added a length to interviews, which the calendar export uses. Moved or renamed interviews keep their calendar ID.
+- Posting checks stop visiting a site that is limiting visits. **Check postings** can later check only the jobs that were left out.
+- **Fetch details** now asks before replacing details of a saved application, and leaves an edited source unchanged.
+
+### 0.26.0
+
+- Added location, workplace (remote, hybrid, or on-site), and salary to applications. They are filled in when the posting provides them, and appear in the details, search, and CSV export.
+
+### 0.25.0
+
+- Added **Export calendar** under **Backup and export**, which saves upcoming interviews and follow-ups for Google Calendar, Outlook, or Apple Calendar.
+
+### 0.24.2
+
+- Fixed fetched titles that included the company and place on LinkedIn and xe.gr. The company now goes in its own field, and the posting date is read from xe.gr.
+- Posting checks now recognize jobs that are still online without a posting date, and removed jobs whose link opens another page on the same site.
+- **Check postings** now lists every posting it checked.
+
+### 0.24.1
+
+- Fixed the application window becoming too wide when the link, title, or category is long.
+
+### 0.24.0
+
+- **Add application** now fills in and fetches a job link that you have just copied, unless it is already saved.
+- Files can be dropped onto an application to attach them, several at a time.
+- Added **Check postings**, which checks every saved job, lists the postings that look closed, and can archive them.
+
+### 0.23.1
+
+- New applications with an applied date now start as **Applied** instead of **Saved**.
+
+### 0.23.0
+
+- The list now starts with overdue and upcoming items, followed by the newest applications. **More filters** also offers **Newest first** and **Company A to Z**.
+- Applied jobs with nothing scheduled now offer a follow-up date a week after applying.
+- Applications without a reply for 14 days are flagged in the list and the next step.
+- The window size, position, and list width are now remembered. The list keeps its width when the window is resized.
+
 ### 0.22.0
 
 - Hid status filters that have no matching applications.

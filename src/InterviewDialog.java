@@ -16,6 +16,7 @@ import java.time.format.ResolverStyle;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
+import java.util.UUID;
 import javax.swing.*;
 
 final class InterviewDialog {
@@ -30,7 +31,8 @@ final class InterviewDialog {
     }
 
     private static String label(ApplicationActivity.Interview interview) {
-        return formatTime(interview.scheduledAt()) + "  |  " + interview.round();
+        return formatTime(interview.scheduledAt()) + "  |  " + interview.round()
+                + "  |  " + interview.minutes() + " min";
     }
 
     /** Returns the updated interviews, or null when the dialog is cancelled. */
@@ -135,6 +137,9 @@ final class InterviewDialog {
             ApplicationActivity.Interview existing) {
         JTextField date = ui.input();
         JTextField time = ui.input();
+        JTextField length = ui.input();
+        length.setText(Integer.toString(existing == null ? ApplicationActivity.Interview.DEFAULT_MINUTES
+                : existing.minutes()));
         JTextField round = ui.input();
         JTextField link = ui.input();
         if (existing != null) {
@@ -147,17 +152,22 @@ final class InterviewDialog {
         JTextArea notes = ui.textArea(existing == null ? "" : existing.notes(), 5);
         var dateField = ui.formField("Date", "DD-MM-YYYY", date, null);
         var timeField = ui.formField("Time", "24-hour, your local time", time, null);
+        var lengthField = ui.formField("Length", "in minutes", length, null);
         var roundField = ui.formField("Round", "such as Phone screen", round, null);
         var linkField = ui.formField("Meeting link", "optional", link, null);
         JPanel fields = new TrackerUi.Columns(220, 16, 12, 2);
         fields.setOpaque(false);
         fields.add(dateField);
         fields.add(timeField);
+        fields.add(lengthField);
         fields.add(roundField);
-        fields.add(linkField);
+        JPanel details = new JPanel(new BorderLayout(0, 12));
+        details.setOpaque(false);
+        details.add(fields, BorderLayout.NORTH);
+        details.add(linkField, BorderLayout.CENTER);
         JPanel form = new JPanel(new BorderLayout(0, 14));
         form.setOpaque(false);
-        form.add(fields, BorderLayout.NORTH);
+        form.add(details, BorderLayout.NORTH);
         form.add(ui.formField("Preparation notes", "", ui.textAreaPane(notes), null), BorderLayout.CENTER);
 
         ApplicationActivity.Interview[] result = {null};
@@ -166,6 +176,7 @@ final class InterviewDialog {
         dialog.addActions(existing == null ? "Add interview" : "Update interview", () -> {
             LocalDate day = null;
             LocalTime clock = null;
+            int minutes = 0;
             URI meetingLink = null;
             try {
                 day = JobApplication.parsePostingDate(date.getText().strip());
@@ -179,6 +190,13 @@ final class InterviewDialog {
             } catch (DateTimeParseException exception) {
                 timeField.setError("Enter a time such as 14:30.");
             }
+            try {
+                minutes = Integer.parseInt(length.getText().strip());
+            } catch (NumberFormatException exception) {
+                // Zero is reported below as well.
+            }
+            lengthField.setError(minutes < 1 || minutes > ApplicationActivity.Interview.MAX_MINUTES
+                    ? "Enter the minutes, such as 45." : null);
             roundField.setError(round.getText().isBlank() ? "Enter the interview round." : null);
             try {
                 meetingLink = link.getText().isBlank() ? null : JobApplication.postingLink(link.getText().strip());
@@ -186,14 +204,14 @@ final class InterviewDialog {
             } catch (IllegalArgumentException exception) {
                 linkField.setError(exception.getMessage());
             }
-            if (dateField.hasError() || timeField.hasError() || roundField.hasError() || linkField.hasError()) {
+            if (dateField.hasError() || timeField.hasError() || lengthField.hasError() || roundField.hasError() || linkField.hasError()) {
                 dialog.fit();
                 (dateField.hasError() ? date : timeField.hasError() ? time
-                        : roundField.hasError() ? round : link).requestFocusInWindow();
+                        : lengthField.hasError() ? length : roundField.hasError() ? round : link).requestFocusInWindow();
                 return;
             }
-            result[0] = new ApplicationActivity.Interview(LocalDateTime.of(day, clock), round.getText().strip(),
-                    meetingLink, notes.getText());
+            result[0] = new ApplicationActivity.Interview(existing == null ? UUID.randomUUID() : existing.id(),
+                    LocalDateTime.of(day, clock), minutes, round.getText().strip(), meetingLink, notes.getText());
             dialog.close();
         });
         dialog.show();
